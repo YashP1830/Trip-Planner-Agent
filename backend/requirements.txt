@@ -1,0 +1,22 @@
+# --- web layer ---
+fastapi
+uvicorn[standard]
+pydantic
+python-dotenv
+
+# --- agent framework ---
+langgraph
+langchain
+langchain-core
+langchain-openai
+langchain-community
+
+# --- postgres persistence (thread-scoped checkpointing) ---
+langgraph-checkpoint-postgres
+psycopg[binary,pool]
+
+# --- tools ---
+langchain-tavily          # get_safety_and_permits, get_transportation_cost
+google-search-results     # serpapi: hotels, youtube, news
+pyowm                     # OpenWeatherMapAPIWrapper backend
+requests                  # unsplash

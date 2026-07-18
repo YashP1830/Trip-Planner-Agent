@@ -1,0 +1,24 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: tripplanner-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tripplanner
+      POSTGRES_PASSWORD: tripplanner
+      POSTGRES_DB: tripplanner
+    # Host port 5433 on purpose: a native Postgres install commonly already
+    # owns 5432, and the container would silently lose the race for it. The
+    # container still listens on 5432 internally.
+    ports:
+      - "5433:5432"
+    volumes:
+      - tripplanner_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tripplanner -d tripplanner"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  tripplanner_pgdata:

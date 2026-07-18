@@ -1,0 +1,728 @@
+"""
+Trip Planner agent graph.
+
+Human-in-the-loop is implemented with LangGraph's native `interrupt()` primitive.
+A node calls `interrupt(payload)`; the graph genuinely pauses mid-node and the
+payload is surfaced to the API. Resuming with `Command(resume=value)` makes that
+same `interrupt()` call return `value` and execution continues from exactly
+where it stopped -- it does NOT restart from START.
+
+Anything appended to state before an `interrupt()` call would be written twice
+(the node re-executes on resume), so all state writes happen after the resume
+value is in hand.
+"""
+
+import asyncio
+import json
+import os
+from datetime import datetime, timezone
+from typing import Any, Dict, List
+
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+from langgraph.graph import StateGraph, START, END
+from langgraph.types import interrupt
+from langchain_openai import ChatOpenAI
+from langchain_core.prompts import ChatPromptTemplate
+
+from memory import profile_prompt_block, fit_note_for
+from state import GraphState
+from tools import (
+    get_weather_forecast,
+    get_transportation_cost,
+    get_accommodation_cost,
+    get_safety_and_permits,
+    get_location_images,
+    get_youtube_vlogs,
+    get_current_news,
+)
+
+load_dotenv()
+
+# Credentials come from the environment. Never hardcode a live key in source.
+llm = ChatOpenAI(
+    model=os.environ.get("LLM_MODEL", "gpt-4o-mini"),
+    base_url=os.environ.get("OPENAI_BASE_URL", "https://api.aicredits.in/v1"),
+    api_key=os.environ.get("OPENAI_API_KEY", ""),
+    temperature=0.7,
+)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _msg(role: str, content: str, kind: str = "text") -> Dict[str, Any]:
+    return {"role": role, "content": content, "kind": kind, "ts": _now()}
+
+
+def _greeting(state: GraphState) -> str:
+    """"Welcome back, Yash. " -- or nothing at all for a first-time traveller."""
+    profile = state.get("profile") or {}
+    name = profile.get("display_name")
+    if not name:
+        return ""
+    trips = ((profile.get("stats") or {}).get("trips_planned")) or 0
+    return f"Welcome back, {name}. " if trips else f"Hi {name}. "
+
+
+# --------------------------------------------------------------------------
+# Structured output schemas
+# --------------------------------------------------------------------------
+class InputRouterSchema(BaseModel):
+    input_type: str = Field(description="Exactly one of: 'place', 'region', 'terrain'")
+
+
+class SuitabilitySchema(BaseModel):
+    possible: str = Field(description="'yes' or 'no'")
+    reason: str = Field(description="One-sentence explanation of safety or accessibility")
+
+
+class IataSchema(BaseModel):
+    iata_code: str = Field(description="The exact 3-letter IATA airport code")
+
+
+class OptionsSchema(BaseModel):
+    options: List[str] = Field(description="4 to 6 concrete suggestions")
+
+
+def _structured(prompt: ChatPromptTemplate, schema, variables: Dict[str, Any], fallback):
+    """
+    Structured-output call that degrades instead of exploding.
+
+    Not every OpenAI-compatible gateway supports tool/function calling, and a
+    hard failure there used to take the whole graph down. If the structured call
+    fails for any reason we return `fallback` so the run can continue.
+    """
+    try:
+        chain = prompt | llm.with_structured_output(schema)
+        return chain.invoke(variables)
+    except Exception:
+        return fallback
+
+
+async def _astructured(prompt: ChatPromptTemplate, schema, variables: Dict[str, Any], fallback):
+    """Off-loop wrapper so blocking LLM calls don't stall the event loop."""
+    return await asyncio.to_thread(_structured, prompt, schema, variables, fallback)
+
+
+# --------------------------------------------------------------------------
+# Nodes
+#
+# Every node is async on purpose. LangGraph executes *sync* nodes in a thread
+# pool, and `interrupt()` reads the run context from a contextvar that does not
+# propagate into that pool -- a sync HITL node raises
+# "Called get_config outside of a runnable context" the moment it interrupts.
+# Async nodes run on the loop itself and keep the context, so HITL works.
+# Blocking LLM/tool calls inside them go through asyncio.to_thread.
+# --------------------------------------------------------------------------
+async def router_node(state: GraphState) -> Dict[str, Any]:
+    prompt = ChatPromptTemplate.from_template(
+        "You are an expert travel routing AI. Analyze the user's input: '{place}'.\n"
+        "Categorize it strictly into one of three types:\n"
+        "1. 'place': a specific city, town, or distinct point of interest (e.g. 'Paris', 'Kyoto').\n"
+        "2. 'region': a broad geographical area, state, or country (e.g. 'Europe', 'Texas').\n"
+        "3. 'terrain': a raw landscape or environment description (e.g. 'snowy mountains').\n"
+        "Return the exact category."
+    )
+    res = await _astructured(
+        prompt,
+        InputRouterSchema,
+        {"place": state.get("place", "")},
+        InputRouterSchema(input_type="place"),
+    )
+
+    target = (res.input_type or "place").strip().lower()
+    if target not in {"place", "region", "terrain"}:
+        target = "place"
+
+    return {
+        "routing_target": target,
+        "current_step": "router",
+        "messages": [
+            _msg("user", f"Plan a {state.get('days')}-day trip to {state.get('place')} "
+                         f"for {state.get('num_people')} people."),
+            _msg("agent", _greeting(state) +
+                 f"Classified '{state.get('place')}' as a **{target}**.", "routing"),
+        ],
+    }
+
+
+async def _suggest(kind: str, subject: str, count_hint: str,
+                   profile: Dict[str, Any] | None = None) -> List[str]:
+    prompt = ChatPromptTemplate.from_template(
+        "You are a travel expert. The traveller specified the {kind}: '{subject}'.\n"
+        "Suggest {count_hint} concrete, well-known travel destinations that fit.\n"
+        "{profile_block}\n"
+        "Avoid suggesting anywhere they have already planned a trip to, unless "
+        "nothing else fits.\n"
+        "Return only the names, no descriptions."
+    )
+    res = await _astructured(
+        prompt,
+        OptionsSchema,
+        {"kind": kind, "subject": subject, "count_hint": count_hint,
+         "profile_block": profile_prompt_block(profile)},
+        OptionsSchema(options=[]),
+    )
+    return [o for o in (res.options or []) if o][:6]
+
+
+async def hitl_terrain_node(state: GraphState) -> Dict[str, Any]:
+    """Terrain given -> ask which region within that terrain profile."""
+    terrain = state.get("place") or state.get("terrain", "")
+    options = await _suggest("terrain", terrain, "5 or 6 regions or areas", state.get("profile"))
+
+    chosen = interrupt({
+        "step": "hitl_terrain_prompt",
+        "question": f"'{terrain}' describes a terrain. Which region would you like to explore?",
+        "options": options,
+        "allow_free_text": True,
+    })
+
+    chosen = str(chosen).strip()
+    return {
+        "terrain": terrain,
+        "region": chosen,
+        "current_step": "hitl_terrain_resolved",
+        "messages": [
+            _msg("agent", f"'{terrain}' is a terrain profile. Which region?", "hitl"),
+            _msg("user", chosen),
+        ],
+    }
+
+
+async def hitl_region_node(state: GraphState) -> Dict[str, Any]:
+    """
+    Region known -> ask which specific place inside it.
+
+    Reached either directly (user typed a region) or from the terrain node,
+    which matches the spec: terrain -> region -> place.
+    """
+    region = state.get("region") or state.get("place", "")
+    options = await _suggest("region", region, "5 or 6 cities or towns", state.get("profile"))
+
+    chosen = interrupt({
+        "step": "hitl_region_prompt",
+        "question": f"'{region}' is a broad region. Which place do you want to visit?",
+        "options": options,
+        "allow_free_text": True,
+    })
+
+    chosen = str(chosen).strip()
+    return {
+        "region": region,
+        "place": chosen,
+        "current_step": "collecting_data",
+        "messages": [
+            _msg("agent", f"'{region}' is a broad region. Which specific place?", "hitl"),
+            _msg("user", chosen),
+        ],
+    }
+
+
+async def process_place_node(state: GraphState) -> Dict[str, Any]:
+    """Place given directly -> derive its terrain and region with the LLM."""
+    place = state.get("place", "")
+    prompt = ChatPromptTemplate.from_template(
+        "For the destination '{place}', name its broader region and its dominant terrain.\n"
+        "Return exactly two items: first the region, then the terrain."
+    )
+    res = await _astructured(prompt, OptionsSchema, {"place": place}, OptionsSchema(options=[]))
+    opts = res.options or []
+
+    return {
+        "region": opts[0] if len(opts) > 0 else "Identified bounds",
+        "terrain": opts[1] if len(opts) > 1 else "Standard landscape",
+        "current_step": "collecting_data",
+    }
+
+
+async def feasibility_checker_node(state: GraphState) -> Dict[str, Any]:
+    place = state.get("place", "")
+    prompt = ChatPromptTemplate.from_template(
+        "You are a strict travel safety and logistics monitor. Evaluate whether "
+        "travelling to '{place}' is feasible right now.\n"
+        "Consider geopolitical safety, active conflict zones, extreme seasonal "
+        "weather, and physical accessibility.\n"
+        "Answer 'yes' or 'no' plus a concise one-sentence reason."
+    )
+    res = await _astructured(
+        prompt,
+        SuitabilitySchema,
+        {"place": place},
+        SuitabilitySchema(possible="yes", reason="Feasibility check unavailable; proceeding."),
+    )
+
+    # Field is `possible` on the schema. Normalise case so routing is reliable --
+    # models happily return "Yes", "NO", "yes." and so on.
+    verdict = (res.possible or "yes").strip().lower()
+    verdict = "no" if verdict.startswith("n") else "yes"
+
+    return {
+        "trip_possible": verdict,
+        "reason": res.reason,
+        "current_step": "feasibility_check",
+        "messages": [_msg("agent", f"Feasibility: **{verdict}**. {res.reason}", "feasibility")],
+    }
+
+
+async def budget_handler_node(state: GraphState) -> Dict[str, Any]:
+    chosen = interrupt({
+        "step": "hitl_budget_prompt",
+        "question": "Select a budget profile for this trip.",
+        "options": ["Low", "Mid", "High", "Custom"],
+        "allow_free_text": False,
+    })
+
+    choice = str(chosen).strip().capitalize()
+    if choice not in {"Low", "Mid", "High", "Custom"}:
+        choice = "Mid"
+
+    return {
+        "budget_choice": choice,
+        "current_step": "budget_configured",
+        "messages": [
+            _msg("agent", "Which budget profile should I plan against?", "hitl"),
+            _msg("user", choice),
+        ],
+    }
+
+
+async def iata_converter_node(state: GraphState) -> Dict[str, Any]:
+    prompt = ChatPromptTemplate.from_template(
+        "What is the primary 3-letter IATA airport code serving '{place}'? "
+        "If several exist, pick the busiest international one."
+    )
+    res = await _astructured(
+        prompt, IataSchema, {"place": state.get("place", "")}, IataSchema(iata_code="")
+    )
+    return {
+        "destination_iata": (res.iata_code or "").strip().upper(),
+        "origin_iata": os.environ.get("DEFAULT_ORIGIN_IATA", "JAI"),
+        "current_step": "iata_converted",
+    }
+
+
+def _safe_json(raw: str, default: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return default
+
+
+def _safe_json(raw: str, default: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return default
+
+
+# --------------------------------------------------------------------------
+# Phase 3: choice-driven planning
+#
+# Research that has no decision attached (weather, safety, news, media) runs
+# unattended. Anything that shapes the trip -- how you travel, where you sleep,
+# how you eat, what you actually do -- is presented as options and paused on.
+# --------------------------------------------------------------------------
+
+AGENT_PICK = "__AGENT_PICK__"  # sentinel from the "Let the agent choose" button
+
+
+class TripOption(BaseModel):
+    label: str = Field(description="Short name for the option")
+    detail: str = Field(description="One sentence on what this option involves")
+    cost: str = Field(description="Estimated cost, with currency and unit")
+    tier: str = Field(description="'Low', 'Mid' or 'High'")
+    mode: str = Field(default="", description="For transport only: Flight, Train, Bus or Road")
+
+
+class TripOptionList(BaseModel):
+    options: List[TripOption] = Field(description="The candidate options")
+
+
+async def research_node(state: GraphState) -> Dict[str, Any]:
+    """
+    Unattended research fan-out.
+
+    Blocking HTTP calls: asyncio.to_thread keeps them off the event loop, and
+    gather runs them concurrently rather than serially.
+    """
+    place = state.get("place", "")
+    days = state.get("days", 3)
+    season = state.get("time_of_year", "")
+
+    def _call(tool, payload):
+        return asyncio.to_thread(tool.invoke, payload)
+
+    weather, safety, media, vlogs, news = await asyncio.gather(
+        _call(get_weather_forecast, {"place": place, "days": days, "time_of_year": season}),
+        _call(get_safety_and_permits, {"place": place, "time_of_year": season}),
+        _call(get_location_images, {"place": place}),
+        _call(get_youtube_vlogs, {"place": place, "time_of_year": season}),
+        _call(get_current_news, {"place": place}),
+    )
+
+    return {
+        "sections": [
+            {"tool_name": "weather", "output": _safe_json(weather, {})},
+            {"tool_name": "safety", "output": _safe_json(safety, {})},
+            {"tool_name": "media", "output": _safe_json(media, {})},
+            {"tool_name": "vlogs", "output": _safe_json(vlogs, {"vlog_links": []})},
+            {"tool_name": "news", "output": _safe_json(news, {"latest_news": []})},
+        ],
+        "current_step": "research_complete",
+        "messages": [_msg("agent", f"Gathered live conditions for {place}.", "tools")],
+    }
+
+
+def _tier_instruction(budget: str) -> str:
+    """
+    How many options, at which tiers.
+
+    'Custom' is the interesting case: rather than generating three complete
+    itineraries and asking the user to pick one wholesale, each section offers
+    one option per tier. The traveller composes their own mix -- splurge on the
+    hotel, economise on food -- which is far more useful than three fixed plans.
+    """
+    if budget == "Custom":
+        return (
+            "Return EXACTLY 3 options: one budget ('Low'), one mid-range ('Mid') "
+            "and one premium ('High'). Set each option's tier accordingly."
+        )
+    return (
+        f"Return EXACTLY 4 distinct options, all appropriate for a '{budget}' "
+        f"budget traveller. Set every option's tier to '{budget}'."
+    )
+
+
+def _context_for(state: GraphState) -> str:
+    """Live tool data plus choices already made, trimmed for the prompt."""
+    sections = {s["tool_name"]: s["output"] for s in state.get("sections", [])}
+    relevant = {k: sections.get(k) for k in ("weather", "safety") if sections.get(k)}
+    chosen = {
+        k: {"label": v.get("label"), "cost": v.get("cost"), "tier": v.get("tier")}
+        for k, v in (state.get("selections") or {}).items()
+    }
+    return json.dumps({"conditions": relevant, "already_chosen": chosen}, default=str)[:2500]
+
+
+def make_selection_nodes(
+    *, key: str, step: str, title: str, question: str, prompt_body: str,
+):
+    """
+    Build the (generator, chooser) pair for one section.
+
+    Deliberately TWO nodes, not one. A node that interrupts re-executes from the
+    top when resumed -- `interrupt()` raises, so nothing the node did is
+    committed. Generating options in the same node as the pause therefore ran
+    the LLM twice for every section: once to build the options, then again on
+    resume, only to throw the second set away. Four sections meant four wasted
+    calls per trip, and the regenerated options could even differ from the ones
+    the user was looking at.
+
+    Splitting them fixes both problems. The generator returns normally, so its
+    options are checkpointed; the chooser does nothing but read that cache and
+    pause. On resume only the chooser replays, and it replays against exactly
+    the options that were shown.
+    """
+
+    async def generate(state: GraphState) -> Dict[str, Any]:
+        budget = state.get("budget_choice") or "Mid"
+
+        prompt = ChatPromptTemplate.from_template(
+            prompt_body
+            + "\n\nDestination: {place}\nRegion: {region}\nTravellers: {num_people}\n"
+            "Duration: {days} days\nTime of year: {season}\n"
+            "Live context: {context}\n"
+            "{profile_block}\n{tier_rule}\n"
+            "Ground every option in the destination and the time of year -- "
+            "seasonal pricing, availability and weather must be reflected.\n"
+            "Where the traveller profile above is populated, order the options so "
+            "the one closest to their established habits comes FIRST (it is also "
+            "what 'let the agent choose' will take). Still offer genuine variety -- "
+            "do not collapse every option into the same style."
+        )
+        res = await _astructured(
+            prompt,
+            TripOptionList,
+            {
+                "place": state.get("place", ""),
+                "region": state.get("region", ""),
+                "num_people": state.get("num_people", 1),
+                "days": state.get("days", 3),
+                "season": state.get("time_of_year") or "not specified",
+                "context": _context_for(state),
+                "profile_block": profile_prompt_block(state.get("profile")),
+                "tier_rule": _tier_instruction(budget),
+            },
+            TripOptionList(options=[]),
+        )
+
+        profile = state.get("profile") or {}
+        options = []
+        for o in (res.options or []):
+            opt = o.model_dump()
+            # Computed from the user's own tier history, not generated -- these
+            # notes assert something about the person and must be accurate.
+            opt["fit_note"] = fit_note_for(opt, profile)
+            options.append(opt)
+
+        return {
+            "option_cache": {key: options},
+            "current_step": f"{key}_options_ready",
+        }
+
+    async def choose(state: GraphState) -> Dict[str, Any]:
+        budget = state.get("budget_choice") or "Mid"
+        options = (state.get("option_cache") or {}).get(key) or []
+
+        if not options:
+            # Never strand the user on an empty prompt: if option generation
+            # failed, record a sensible default and keep the graph moving.
+            fallback = {
+                "label": f"Standard {key}",
+                "detail": "Option generation was unavailable; using a sensible default.",
+                "cost": "See itinerary",
+                "tier": budget if budget != "Custom" else "Mid",
+                "mode": "",
+            }
+            return {
+                "selections": {key: fallback},
+                "current_step": f"{key}_selected",
+                "messages": [_msg("agent", f"Defaulted {title.lower()} (no options returned).", "hitl")],
+            }
+
+        answer = interrupt({
+            "step": step,
+            "title": title,
+            "question": question,
+            "options": options,          # rich objects, not bare strings
+            "kind": "option_cards",
+            "allow_agent_pick": True,
+            "allow_free_text": False,
+        })
+
+        chosen = _resolve_choice(answer, options)
+        auto = str(answer).strip() == AGENT_PICK
+
+        return {
+            "selections": {key: chosen},
+            "current_step": f"{key}_selected",
+            "messages": [
+                _msg("agent", question, "hitl"),
+                _msg(
+                    "user",
+                    f"{chosen['label']} ({chosen['tier']}, {chosen['cost']})"
+                    + (" — chosen by the agent" if auto else ""),
+                ),
+            ],
+        }
+
+    generate.__name__ = f"{key}_options_node"
+    choose.__name__ = f"{key}_choose_node"
+    return generate, choose
+
+
+def _resolve_choice(answer: Any, options: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Turn whatever came back from the UI into one of the offered options.
+
+    Accepts the agent-pick sentinel, an index, a full option object, or a label
+    string, and always lands on a real option -- a resume value that matched
+    nothing would otherwise write a malformed selection into state.
+    """
+    if isinstance(answer, dict) and answer.get("label"):
+        for opt in options:
+            if opt["label"] == answer["label"]:
+                return opt
+        return answer
+
+    text = str(answer).strip()
+    if text == AGENT_PICK or not text:
+        return options[0]  # options are generated best-first
+
+    if text.isdigit():
+        idx = int(text)
+        if 0 <= idx < len(options):
+            return options[idx]
+
+    lowered = text.lower()
+    for opt in options:
+        if opt["label"].lower() == lowered:
+            return opt
+    for opt in options:
+        if lowered in opt["label"].lower():
+            return opt
+
+    return options[0]
+
+
+transport_options_node, transport_choose_node = make_selection_nodes(
+    key="transport",
+    step="hitl_transport_prompt",
+    title="Choose how you travel",
+    question="How do you want to reach and move around your destination?",
+    prompt_body=(
+        "You are a travel logistics expert. Propose ways to reach the "
+        "destination from {region} and move around once there.\n"
+        "Mix modes across the list where sensible -- flight, train, bus and road "
+        "are all fair game -- and set each option's `mode` field accordingly.\n"
+        "Include both the arrival journey and local mobility in `detail`."
+    ),
+)
+
+accommodation_options_node, accommodation_choose_node = make_selection_nodes(
+    key="accommodation",
+    step="hitl_accommodation_prompt",
+    title="Choose where you stay",
+    question="Which accommodation suits you best?",
+    prompt_body=(
+        "You are a hotel booking specialist. Propose places to stay.\n"
+        "Name real, plausible property types and areas of the destination, and "
+        "quote a per-night rate in `cost`."
+    ),
+)
+
+food_options_node, food_choose_node = make_selection_nodes(
+    key="food",
+    step="hitl_food_prompt",
+    title="Choose how you eat",
+    question="What kind of dining do you want on this trip?",
+    prompt_body=(
+        "You are a local food expert. Propose dining approaches, from street "
+        "food and local canteens to fine dining.\n"
+        "Reference dishes and food areas the destination is actually known for, "
+        "and quote an estimated daily food spend per person in `cost`."
+    ),
+)
+
+activities_options_node, activities_choose_node = make_selection_nodes(
+    key="activities",
+    step="hitl_activities_prompt",
+    title="Choose what you do",
+    question="Which set of experiences should the itinerary be built around?",
+    prompt_body=(
+        "You are a local experience curator. Propose themed activity bundles "
+        "(for example: heritage and museums, outdoor and adventure, food and "
+        "markets, relaxed and scenic).\n"
+        "Name specific real attractions in `detail`, and quote the bundle's "
+        "total estimated cost per person in `cost`."
+    ),
+)
+
+
+_ITINERARY_TEMPLATE = (
+    "You are an elite travel concierge. Create an engaging, realistic {days}-day "
+    "itinerary for {place} for {num_people} traveller(s).\n"
+    "{profile_block}\n"
+    "If you know the traveller's name, open with a short warm line addressed to "
+    "them. Where it is genuinely useful, draw a comparison to a trip they have "
+    "planned before (e.g. \"a slower pace than your Kyoto trip\") -- only if the "
+    "profile actually lists such a trip. Never invent past travel.\n"
+    "Time of year: {season}. Treat this as authoritative -- opening hours, "
+    "seasonal closures, daylight, festivals and weather must all match it.\n\n"
+    "The traveller has personally chosen each of the following. Build the plan "
+    "around these exact choices; do not substitute alternatives:\n{selections}\n\n"
+    "Live context:\n{context}\n\n"
+    "Formatting rules:\n"
+    "1. Strict clean Markdown (e.g. ### Day 1: [Theme]).\n"
+    "2. Break each day into **Morning**, **Midday**, **Afternoon**, **Evening**.\n"
+    "3. Reference the chosen transport, stay, dining style and activities by name.\n"
+    "4. Weave the live weather and safety data into the activities naturally.\n"
+    "5. Close with a **Budget Summary** table totalling the selected costs."
+)
+
+
+async def itinerary_generator_node(state: GraphState) -> Dict[str, Any]:
+    sections_dict = {s["tool_name"]: s["output"] for s in state.get("sections", [])}
+    selections = state.get("selections") or {}
+
+    pretty = "\n".join(
+        f"- {name.title()}: {opt.get('label')} "
+        f"({opt.get('tier')} tier, {opt.get('cost')})"
+        f"{' via ' + opt['mode'] if opt.get('mode') else ''}"
+        f"\n    {opt.get('detail', '')}"
+        for name, opt in selections.items()
+    ) or "- No explicit selections were made."
+
+    rendered = _ITINERARY_TEMPLATE.format(
+        days=state.get("days", 3),
+        place=state.get("place", ""),
+        num_people=state.get("num_people", 1),
+        season=state.get("time_of_year") or "not specified",
+        profile_block=profile_prompt_block(state.get("profile")),
+        selections=pretty,
+        context=json.dumps(sections_dict, default=str)[:5000],
+    )
+    res = await asyncio.to_thread(llm.invoke, rendered)
+
+    return {
+        "sections": [{"tool_name": "itinerary", "output": {"plan": res.content}}],
+        "current_step": "completed",
+        "messages": [_msg("agent", "Built your itinerary from the choices you made.", "itinerary")],
+    }
+
+
+# --------------------------------------------------------------------------
+# Routing
+# --------------------------------------------------------------------------
+def route_after_input(state: GraphState) -> str:
+    target = state.get("routing_target")
+    if target == "region":
+        return "hitl_region"
+    if target == "terrain":
+        return "hitl_terrain"
+    return "process_place"
+
+
+def route_after_check(state: GraphState) -> str:
+    return END if state.get("trip_possible") == "no" else "budget_handler"
+
+
+# --------------------------------------------------------------------------
+# Assembly
+# --------------------------------------------------------------------------
+def build_graph(checkpointer):
+    builder = StateGraph(GraphState)
+
+    builder.add_node("router", router_node)
+    builder.add_node("process_place", process_place_node)
+    builder.add_node("hitl_region", hitl_region_node)
+    builder.add_node("hitl_terrain", hitl_terrain_node)
+    builder.add_node("feasibility_checker", feasibility_checker_node)
+    builder.add_node("budget_handler", budget_handler_node)
+    builder.add_node("iata_converter", iata_converter_node)
+    builder.add_node("research", research_node)
+    # Each section is a generate -> pause pair; see make_selection_nodes.
+    for _k in ("transport", "accommodation", "food", "activities"):
+        builder.add_node(f"{_k}_options", globals()[f"{_k}_options_node"])
+        builder.add_node(f"{_k}_choose", globals()[f"{_k}_choose_node"])
+    builder.add_node("itinerary_generator", itinerary_generator_node)
+
+    builder.add_edge(START, "router")
+    builder.add_conditional_edges(
+        "router", route_after_input,
+        ["process_place", "hitl_region", "hitl_terrain"],
+    )
+    builder.add_edge("process_place", "feasibility_checker")
+    # terrain -> region -> feasibility, per the spec's cascade.
+    builder.add_edge("hitl_terrain", "hitl_region")
+    builder.add_edge("hitl_region", "feasibility_checker")
+    builder.add_conditional_edges(
+        "feasibility_checker", route_after_check, [END, "budget_handler"]
+    )
+    builder.add_edge("budget_handler", "iata_converter")
+    builder.add_edge("iata_converter", "research")
+    # Each selection node pauses for a human choice before the next one runs,
+    # and each sees the choices already made (see _context_for).
+    _flow = ["research", "transport", "accommodation", "food", "activities"]
+    for _prev, _k in zip(_flow, _flow[1:]):
+        _from = _prev if _prev == "research" else f"{_prev}_choose"
+        builder.add_edge(_from, f"{_k}_options")
+        builder.add_edge(f"{_k}_options", f"{_k}_choose")
+    builder.add_edge("activities_choose", "itinerary_generator")
+    builder.add_edge("itinerary_generator", END)
+
+    return builder.compile(checkpointer=checkpointer)
