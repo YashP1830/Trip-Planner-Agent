@@ -73,7 +73,6 @@ export const useTripStore = create((set, get) => ({
 
   threadId: null,
   activeStepId: null,
-  streamingText: '',
   pendingInterrupt: null, // { step, question, options, allow_free_text }
 
   threads: [],
@@ -81,8 +80,11 @@ export const useTripStore = create((set, get) => ({
 
   // ---- shared stream handlers -------------------------------------------
   _handlers: () => ({
-    onNode: (id) => id && set({ activeStepId: id, streamingText: '' }),
-    onToken: (t) => set((s) => ({ streamingText: s.streamingText + t })),
+    onNode: (id) => id && set({ activeStepId: id }),
+    // Token frames still arrive but are intentionally dropped: the UI shows a
+    // stage label instead of raw model output, and accumulating an unbounded
+    // string re-rendered the tree on every chunk for something never displayed.
+    onToken: () => {},
     onInterrupt: (payload) =>
       set({ pendingInterrupt: payload, activeStepId: payload?.step || get().activeStepId }),
     onError: (message) => set({ error: message }),
@@ -109,7 +111,6 @@ export const useTripStore = create((set, get) => ({
       pendingInterrupt: null,
       threadId,
       activeStepId: 'router',
-      streamingText: '',
       isStreaming: false,
     });
 
@@ -135,7 +136,7 @@ export const useTripStore = create((set, get) => ({
   submitIntervention: async (value) => {
     const { threadId } = get();
     if (!threadId || !value) return;
-    set({ error: null, isStreaming: true, streamingText: '', pendingInterrupt: null });
+    set({ error: null, isStreaming: true, pendingInterrupt: null });
 
     try {
       const res = await apiStream('/api/trip/continue', {
@@ -167,7 +168,7 @@ export const useTripStore = create((set, get) => ({
 
   /** Rehydrate a past thread's full state from the Postgres checkpoint. */
   openThread: async (threadId) => {
-    set({ loading: true, error: null, streamingText: '' });
+    set({ loading: true, error: null });
     try {
       const { state, pending_interrupt } = await apiJson(`/api/threads/${threadId}`);
 
@@ -206,7 +207,7 @@ export const useTripStore = create((set, get) => ({
     localStorage.removeItem(LAST_THREAD_KEY);
     set({
       graphState: null, loading: false, isStreaming: false, error: null,
-      threadId: null, activeStepId: null, streamingText: '',
+      threadId: null, activeStepId: null,
       pendingInterrupt: null, threads: [], threadsLoading: false,
     });
   },
@@ -220,7 +221,6 @@ export const useTripStore = create((set, get) => ({
       error: null,
       threadId: null,
       activeStepId: null,
-      streamingText: '',
       pendingInterrupt: null,
     });
   },

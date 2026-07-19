@@ -330,16 +330,140 @@ def _safe_json(raw: str, default: Dict[str, Any]) -> Dict[str, Any]:
 AGENT_PICK = "__AGENT_PICK__"  # sentinel from the "Let the agent choose" button
 
 
+class JourneyLeg(BaseModel):
+    """One hop of a journey. Multi-leg trips are the norm, not the exception."""
+    from_place: str = Field(description="Where this leg starts")
+    to_place: str = Field(description="Where this leg ends")
+    mode: str = Field(description="Flight, Train, Bus, Road or Ferry")
+    cost: str = Field(description="Estimated cost of THIS leg only, per person")
+    duration: str = Field(default="", description="Approximate travel time")
+
+
 class TripOption(BaseModel):
     label: str = Field(description="Short name for the option")
     detail: str = Field(description="One sentence on what this option involves")
-    cost: str = Field(description="Estimated cost, with currency and unit")
+    cost: str = Field(description="Total estimated cost, with currency and unit")
     tier: str = Field(description="'Low', 'Mid' or 'High'")
     mode: str = Field(default="", description="For transport only: Flight, Train, Bus or Road")
+    legs: List[JourneyLeg] = Field(
+        default_factory=list,
+        description="Transport only: every hop from origin to destination, in order",
+    )
 
 
 class TripOptionList(BaseModel):
     options: List[TripOption] = Field(description="The candidate options")
+
+
+class RouteAnalysis(BaseModel):
+    direct_available: bool = Field(
+        description="True if a direct service exists from the origin to the destination"
+    )
+    direct_modes: List[str] = Field(
+        default_factory=list,
+        description="Modes with a direct service (Flight, Train, Bus, Road)",
+    )
+    hub_city: str = Field(
+        default="",
+        description="If no direct service, the nearest major transit hub to route through",
+    )
+    hub_access_modes: List[str] = Field(
+        default_factory=list,
+        description="How to reach that hub from the origin (Train, Bus, Road, Flight)",
+    )
+    notes: str = Field(default="", description="One sentence explaining the routing")
+
+
+async def route_analysis_node(state: GraphState) -> Dict[str, Any]:
+    """
+    Work out how the origin actually connects to the destination.
+
+    Runs BEFORE transport options are generated, and for a good reason: asked to
+    invent transport options cold, a model will happily offer "direct flight
+    Jaipur to Paris" for a route that has no such service. Establishing
+    connectivity as a separate, structured step means the option generator is
+    told the real shape of the journey and prices the legs that actually exist.
+    """
+    origin = state.get("origin", "")
+    place = state.get("place", "")
+
+    if not origin:
+        return {"origin_analysis": {}, "current_step": "route_analysed"}
+
+    prompt = ChatPromptTemplate.from_template(
+        "You are a transport connectivity expert. A traveller wants to go from "
+        "'{origin}' to '{place}' in {season}.\n\n"
+        "Determine, realistically:\n"
+        "1. Is there a DIRECT service from {origin} to {place}? Consider flights, "
+        "trains, buses and driving. A small city usually has no direct "
+        "international flight — be honest rather than optimistic.\n"
+        "2. If direct services exist, which modes?\n"
+        "3. If NOT, what is the nearest major transit hub to {origin} that does "
+        "connect to {place}, and how would the traveller reach that hub?\n\n"
+        "Example: from Jaipur to Paris there is usually no direct flight, so the "
+        "hub is Delhi, reachable from Jaipur by train, bus or road.\n"
+        "Answer only about real-world connectivity."
+    )
+    res = await _astructured(
+        prompt,
+        RouteAnalysis,
+        {
+            "origin": origin,
+            "place": place,
+            "season": state.get("time_of_year") or "the near future",
+        },
+        # Assuming a direct service is the safer failure: it degrades to the
+        # old single-leg behaviour instead of inventing a hub that may not exist.
+        RouteAnalysis(direct_available=True, direct_modes=["Flight"]),
+    )
+
+    analysis = res.model_dump()
+    if analysis["direct_available"]:
+        summary = (f"Direct {'/'.join(analysis['direct_modes']) or 'service'} "
+                   f"available from {origin}.")
+    else:
+        summary = (f"No direct service from {origin}; routing via "
+                   f"{analysis['hub_city'] or 'a nearby hub'}.")
+
+    return {
+        "origin_analysis": analysis,
+        "current_step": "route_analysed",
+        "messages": [_msg("agent", summary, "routing")],
+    }
+
+
+def _route_instruction(state: GraphState) -> str:
+    """Turn the connectivity analysis into concrete instructions for options."""
+    origin = state.get("origin", "")
+    place = state.get("place", "")
+    if not origin:
+        return ""
+
+    analysis = state.get("origin_analysis") or {}
+
+    if analysis.get("direct_available"):
+        modes = ", ".join(analysis.get("direct_modes") or []) or "available modes"
+        return (
+            f"\nJOURNEY: the traveller departs from {origin}.\n"
+            f"Direct services exist ({modes}). Build single-leg options, and where "
+            f"a cheaper or faster indirect routing genuinely exists, offer that too "
+            f"as a separate multi-leg option.\n"
+            f"Populate `legs` for EVERY option — one entry for a direct journey.\n"
+        )
+
+    hub = analysis.get("hub_city") or "the nearest major hub"
+    access = ", ".join(analysis.get("hub_access_modes") or []) or "train, bus or road"
+    return (
+        f"\nJOURNEY: the traveller departs from {origin}.\n"
+        f"There is NO direct service from {origin} to {place}. The journey must "
+        f"route via {hub}, reachable from {origin} by {access}.\n"
+        f"Build each option as a COMPLETE door-to-door journey and populate `legs` "
+        f"with every hop in order — e.g. leg 1 {origin}->{hub}, leg 2 {hub}->{place}.\n"
+        f"Price EVERY leg separately in its `cost`, including the {origin}->{hub} "
+        f"leg. The option's top-level `cost` must be the TOTAL of all legs.\n"
+        f"Vary the options: different modes for the first leg (train vs bus vs "
+        f"road) and different service levels for the onward leg.\n"
+    )
 
 
 async def research_node(state: GraphState) -> Dict[str, Any]:
@@ -410,6 +534,7 @@ def _context_for(state: GraphState) -> str:
 
 def make_selection_nodes(
     *, key: str, step: str, title: str, question: str, prompt_body: str,
+    extra_instruction=None,
 ):
     """
     Build the (generator, chooser) pair for one section.
@@ -436,7 +561,7 @@ def make_selection_nodes(
             + "\n\nDestination: {place}\nRegion: {region}\nTravellers: {num_people}\n"
             "Duration: {days} days\nTime of year: {season}\n"
             "Live context: {context}\n"
-            "{profile_block}\n{tier_rule}\n"
+            "{profile_block}{route_block}\n{tier_rule}\n"
             "Ground every option in the destination and the time of year -- "
             "seasonal pricing, availability and weather must be reflected.\n"
             "Where the traveller profile above is populated, order the options so "
@@ -455,6 +580,7 @@ def make_selection_nodes(
                 "season": state.get("time_of_year") or "not specified",
                 "context": _context_for(state),
                 "profile_block": profile_prompt_block(state.get("profile")),
+                "route_block": extra_instruction(state) if extra_instruction else "",
                 "tier_rule": _tier_instruction(budget),
             },
             TripOptionList(options=[]),
@@ -563,14 +689,14 @@ transport_options_node, transport_choose_node = make_selection_nodes(
     key="transport",
     step="hitl_transport_prompt",
     title="Choose how you travel",
-    question="How do you want to reach and move around your destination?",
+    question="How do you want to reach your destination and get around?",
     prompt_body=(
-        "You are a travel logistics expert. Propose ways to reach the "
-        "destination from {region} and move around once there.\n"
-        "Mix modes across the list where sensible -- flight, train, bus and road "
-        "are all fair game -- and set each option's `mode` field accordingly.\n"
-        "Include both the arrival journey and local mobility in `detail`."
+        "You are a travel logistics expert. Propose complete door-to-door "
+        "journeys to the destination, plus how to get around once there.\n"
+        "Set each option's `mode` to the PRIMARY long-haul mode.\n"
+        "Mention local mobility at the destination in `detail`."
     ),
+    extra_instruction=_route_instruction,
 )
 
 accommodation_options_node, accommodation_choose_node = make_selection_nodes(
@@ -615,7 +741,7 @@ activities_options_node, activities_choose_node = make_selection_nodes(
 
 _ITINERARY_TEMPLATE = (
     "You are an elite travel concierge. Create an engaging, realistic {days}-day "
-    "itinerary for {place} for {num_people} traveller(s).\n"
+    "itinerary for {place} for {num_people} traveller(s), departing from {origin}.\n"
     "{profile_block}\n"
     "If you know the traveller's name, open with a short warm line addressed to "
     "them. Where it is genuinely useful, draw a comparison to a trip they have "
@@ -631,13 +757,28 @@ _ITINERARY_TEMPLATE = (
     "2. Break each day into **Morning**, **Midday**, **Afternoon**, **Evening**.\n"
     "3. Reference the chosen transport, stay, dining style and activities by name.\n"
     "4. Weave the live weather and safety data into the activities naturally.\n"
-    "5. Close with a **Budget Summary** table totalling the selected costs."
+    "5. If the journey has multiple legs, describe getting from the origin to "
+    "the departure hub as part of Day 1 -- it is real travel time, not a "
+    "footnote.\n"
+    "6. Output ONLY the day-by-day plan. Do NOT append a budget summary or cost "
+    "table -- the interface renders costs separately, and a table here would "
+    "duplicate it."
 )
 
 
 async def itinerary_generator_node(state: GraphState) -> Dict[str, Any]:
     sections_dict = {s["tool_name"]: s["output"] for s in state.get("sections", [])}
     selections = state.get("selections") or {}
+
+    journey = ""
+    transport = (selections.get("transport") or {})
+    if transport.get("legs"):
+        journey = "\nJourney breakdown (include these costs in the budget summary):\n" + "\n".join(
+            f"  {i}. {leg.get('from_place')} -> {leg.get('to_place')} "
+            f"by {leg.get('mode')} — {leg.get('cost')}"
+            f"{' (' + leg['duration'] + ')' if leg.get('duration') else ''}"
+            for i, leg in enumerate(transport["legs"], 1)
+        )
 
     pretty = "\n".join(
         f"- {name.title()}: {opt.get('label')} "
@@ -646,12 +787,14 @@ async def itinerary_generator_node(state: GraphState) -> Dict[str, Any]:
         f"\n    {opt.get('detail', '')}"
         for name, opt in selections.items()
     ) or "- No explicit selections were made."
+    pretty += journey
 
     rendered = _ITINERARY_TEMPLATE.format(
         days=state.get("days", 3),
         place=state.get("place", ""),
         num_people=state.get("num_people", 1),
         season=state.get("time_of_year") or "not specified",
+        origin=state.get("origin") or "an unspecified origin",
         profile_block=profile_prompt_block(state.get("profile")),
         selections=pretty,
         context=json.dumps(sections_dict, default=str)[:5000],
@@ -694,6 +837,7 @@ def build_graph(checkpointer):
     builder.add_node("feasibility_checker", feasibility_checker_node)
     builder.add_node("budget_handler", budget_handler_node)
     builder.add_node("iata_converter", iata_converter_node)
+    builder.add_node("route_analysis", route_analysis_node)
     builder.add_node("research", research_node)
     # Each section is a generate -> pause pair; see make_selection_nodes.
     for _k in ("transport", "accommodation", "food", "activities"):
@@ -714,7 +858,8 @@ def build_graph(checkpointer):
         "feasibility_checker", route_after_check, [END, "budget_handler"]
     )
     builder.add_edge("budget_handler", "iata_converter")
-    builder.add_edge("iata_converter", "research")
+    builder.add_edge("iata_converter", "route_analysis")
+    builder.add_edge("route_analysis", "research")
     # Each selection node pauses for a human choice before the next one runs,
     # and each sees the choices already made (see _context_for).
     _flow = ["research", "transport", "accommodation", "food", "activities"]

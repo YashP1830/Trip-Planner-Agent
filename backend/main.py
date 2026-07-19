@@ -89,6 +89,7 @@ async def require_internal(
 class StartFlowRequest(BaseModel):
     thread_id: str
     place: str
+    origin: str = ""
     num_people: int = 1
     days: int = 3
     time_of_year: str = ""
@@ -110,6 +111,7 @@ NODE_ID_MAP = {
     "feasibility_checker": "feasibility_check",
     "budget_handler": "hitl_budget_prompt",
     "iata_converter": "researching",
+    "route_analysis": "researching",
     "research": "researching",
     # Generator and chooser share a rail step: the user sees one stage.
     "transport_options": "hitl_transport_prompt",
@@ -242,6 +244,7 @@ async def start_trip(req: StartFlowRequest, user_id: str = Depends(require_inter
     profile = await persistence.get_profile(user_id) or {}
     initial = new_state(
         place=req.place,
+        origin=req.origin.strip(),
         num_people=req.num_people,
         days=req.days,
         time_of_year=req.time_of_year,

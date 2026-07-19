@@ -52,6 +52,13 @@ class GraphState(TypedDict, total=False):
     num_people: int
     days: int
     time_of_year: str
+    origin: str            # where the journey starts (usually home)
+
+    # How the origin actually connects to the destination: whether a direct
+    # service exists, and which hub to route through if it doesn't. Computed
+    # once and reused, so the transport options can be built around real
+    # connectivity instead of the model guessing per option.
+    origin_analysis: Dict[str, Any]
 
     # --- routing / control ---
     routing_target: str      # "place" | "region" | "terrain"
@@ -98,6 +105,8 @@ def new_state(**overrides: Any) -> Dict[str, Any]:
         "num_people": 1,
         "days": 3,
         "time_of_year": "",
+        "origin": "",
+        "origin_analysis": {},
         "routing_target": "",
         "current_step": "",
         "trip_possible": "",

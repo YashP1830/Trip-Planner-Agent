@@ -2,11 +2,10 @@ import React, { useEffect } from 'react';
 import { useAuthStore } from '../store/useAuthStore';
 import { useTripStore } from '../store/useTripStore';
 import { useProfileStore } from '../store/useProfileStore';
-import ProfilePanel from './ProfilePanel';
 
 const STATUS_LABEL = {
   running: 'In progress',
-  awaiting_input: 'Needs your input',
+  awaiting_input: 'Needs input',
   completed: 'Complete',
   aborted: 'Not feasible',
 };
@@ -24,128 +23,104 @@ function relativeTime(iso) {
 }
 
 export default function Dashboard({ onNewTrip, onOpenTrip }) {
-  const { user, logout } = useAuthStore();
-  const { threads, threadsLoading, loadThreads, deleteThread, clearSessionData } =
-    useTripStore();
-  const { profile, clearProfile } = useProfileStore();
+  const { user } = useAuthStore();
+  const { threads, threadsLoading, loadThreads, deleteThread } = useTripStore();
+  const { profile } = useProfileStore();
 
   useEffect(() => {
     loadThreads();
   }, [loadThreads]);
 
-  const handleLogout = async () => {
-    await logout();
-    // Wipe both stores: neither the previous user's trips nor their travel
-    // profile should be visible to whoever signs in next on this machine.
-    clearSessionData();
-    clearProfile();
-  };
-
   const completed = threads.filter((t) => t.status === 'completed').length;
   const needsInput = threads.filter((t) => t.status === 'awaiting_input').length;
-  // Prefer the name from the travel profile: it's the one the user can edit,
-  // and the one the agent addresses them by inside the graph.
   const firstName = (profile?.display_name || user?.name || user?.email || 'traveller')
     .split(/[\s@]/)[0];
 
   return (
-    <div className="tp-root">
-      <div className="tp-shell">
-        <header className="tp-header">
-          <div className="tp-title-group">
-            <p className="tp-eyebrow">Your dashboard</p>
-            <h1>Welcome back, {firstName}</h1>
-            <p className="tp-subheading">
-              {threads.length === 0
-                ? 'You have no saved trips yet — plan your first one below.'
-                : `${threads.length} trip${threads.length === 1 ? '' : 's'} planned so far.`}
-            </p>
-          </div>
-          <div className="tp-header-actions">
-            <span className="tp-user-chip" title={user?.email}>
-              {user?.email}
-            </span>
-            <button className="tp-btn tp-btn-secondary" onClick={handleLogout}>
-              Sign out
-            </button>
-          </div>
-        </header>
+    <div className="tp-shell fade-in">
+      <div className="tp-page-head">
+        <div>
+          <h1 className="tp-h1">Welcome back, {firstName}</h1>
+          <p className="tp-sub">
+            {threads.length === 0
+              ? 'No trips yet — plan your first one below.'
+              : `${threads.length} trip${threads.length === 1 ? '' : 's'} planned so far`}
+          </p>
+        </div>
+        <span className="tp-pill">{user?.email}</span>
+      </div>
 
-        <ProfilePanel />
+      <div className="tp-stat-row">
+        <div className="tp-stat">
+          <div className="tp-stat-value">{threads.length}</div>
+          <div className="tp-stat-label">Total trips</div>
+        </div>
+        <div className="tp-stat">
+          <div className="tp-stat-value">{completed}</div>
+          <div className="tp-stat-label">Completed</div>
+        </div>
+        <div className="tp-stat">
+          <div className={`tp-stat-value ${needsInput ? 'is-accent' : ''}`}>
+            {needsInput}
+          </div>
+          <div className="tp-stat-label">Awaiting you</div>
+        </div>
+        <button className="tp-stat-new" onClick={onNewTrip}>
+          <span className="tp-stat-plus">+</span>
+          <span>
+            Plan a<br />new trip
+          </span>
+        </button>
+      </div>
 
-        <div className="tp-stat-row">
-          <div className="tp-stat-card">
-            <span className="tp-stat-value">{threads.length}</span>
-            <span className="tp-stat-label">Total trips</span>
-          </div>
-          <div className="tp-stat-card">
-            <span className="tp-stat-value">{completed}</span>
-            <span className="tp-stat-label">Completed</span>
-          </div>
-          <div className="tp-stat-card">
-            <span className="tp-stat-value">{needsInput}</span>
-            <span className="tp-stat-label">Awaiting you</span>
-          </div>
-          <button className="tp-stat-card tp-new-trip-card" onClick={onNewTrip}>
-            <span className="tp-new-trip-plus">+</span>
-            <span className="tp-stat-label">Plan a new trip</span>
+      <p className="tp-section-label">Your trips</p>
+
+      {threadsLoading && threads.length === 0 && (
+        <p className="tp-sub">Loading your trips…</p>
+      )}
+
+      {!threadsLoading && threads.length === 0 && (
+        <div className="tp-empty">
+          <div className="tp-empty-icon">🧭</div>
+          <h3>No trips yet</h3>
+          <p>
+            Every trip you plan is saved to your account — including ones you leave
+            half-finished. Start one and come back to it whenever.
+          </p>
+          <button className="tp-btn tp-btn-primary" onClick={onNewTrip}>
+            Plan your first trip
           </button>
         </div>
+      )}
 
-        <section className="tp-trips-section">
-          <h4 className="tp-section-title">Your trips</h4>
-
-          {threadsLoading && <p className="tp-threads-empty">Loading your trips…</p>}
-
-          {!threadsLoading && threads.length === 0 && (
-            <div className="tp-empty-state">
-              <div className="tp-empty-icon">🧭</div>
-              <h3>No trips yet</h3>
-              <p>
-                Every trip you plan is saved to your account — including ones you
-                leave half-finished. Start one and come back to it whenever.
-              </p>
-              <button className="tp-btn tp-btn-primary" onClick={onNewTrip}>
-                Plan your first trip
+      {threads.length > 0 && (
+        <div className="tp-trip-grid">
+          {threads.map((t) => (
+            <div key={t.thread_id} className="tp-trip">
+              <button className="tp-trip-main" onClick={() => onOpenTrip(t.thread_id)}>
+                <div className="tp-trip-top">
+                  <span className="tp-trip-name">{t.title || 'Untitled trip'}</span>
+                  <span className={`tp-badge is-${t.status}`}>
+                    {STATUS_LABEL[t.status] || t.status}
+                  </span>
+                </div>
+                <div className="tp-trip-meta">
+                  {t.days} day{t.days === 1 ? '' : 's'} · {t.num_people} traveller
+                  {t.num_people === 1 ? '' : 's'}
+                </div>
+                <div className="tp-trip-time">Updated {relativeTime(t.updated_at)}</div>
+              </button>
+              <button
+                className="tp-trip-del"
+                title="Delete this trip"
+                onClick={() => deleteThread(t.thread_id)}
+              >
+                ×
               </button>
             </div>
-          )}
-
-          {threads.length > 0 && (
-            <div className="tp-trip-grid">
-              {threads.map((t) => (
-                <div key={t.thread_id} className="tp-trip-card">
-                  <button
-                    className="tp-trip-card-main"
-                    onClick={() => onOpenTrip(t.thread_id)}
-                  >
-                    <div className="tp-trip-card-head">
-                      <h3>{t.title || 'Untitled trip'}</h3>
-                      <span className={`tp-thread-status status-${t.status}`}>
-                        {STATUS_LABEL[t.status] || t.status}
-                      </span>
-                    </div>
-                    <p className="tp-trip-card-meta">
-                      {t.days} day{t.days === 1 ? '' : 's'} · {t.num_people}{' '}
-                      traveller{t.num_people === 1 ? '' : 's'}
-                    </p>
-                    <p className="tp-trip-card-time">
-                      Updated {relativeTime(t.updated_at)}
-                    </p>
-                  </button>
-                  <button
-                    className="tp-trip-card-delete"
-                    title="Delete this trip"
-                    onClick={() => deleteThread(t.thread_id)}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

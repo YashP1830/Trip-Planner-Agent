@@ -1,484 +1,500 @@
-import React, { useState, useEffect } from "react";
-import "../App.css";
-import { useTripStore } from "../store/useTripStore";
-import AgentTrace from "./AgentTrace";
-import HitlCard from "./HitlCard";
-import ReactMarkdown from "react-markdown";
+import React, { useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import { useTripStore } from '../store/useTripStore';
+import { useProfileStore } from '../store/useProfileStore';
+import ProgressRail from './ProgressRail';
+import HitlCard from './HitlCard';
+import { budgetBreakdown, fmtMoney, parseDays, stripBudgetSection } from '../lib/results';
 
 // Handles watch?v=, youtu.be/, /embed/ and /shorts/ links.
 const extractYouTubeId = (url) => {
-  if (typeof url !== "string") return null;
-  const re =
-    /(?:youtu\.be\/|\/embed\/|\/shorts\/|\/v\/|watch\?v=|&v=)([A-Za-z0-9_-]{11})/;
-  const match = url.match(re);
-  return match ? match[1] : null;
+  if (typeof url !== 'string') return null;
+  const m = url.match(
+    /(?:youtu\.be\/|\/embed\/|\/shorts\/|\/v\/|watch\?v=|&v=)([A-Za-z0-9_-]{11})/,
+  );
+  return m ? m[1] : null;
 };
 
 const MONTHS = [
-  "January", "February", "March", "April", "May", "June",
-  "July", "August", "September", "October", "November", "December",
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
 ];
-// Current year plus the next two — nobody plans a trip four years out, and a
-// longer list makes the dropdown worse.
+// Current year plus two — nobody plans four years out, and a longer list
+// only makes the dropdown worse.
 const YEARS = Array.from({ length: 3 }, (_, i) => String(new Date().getFullYear() + i));
 
 export default function Planner({ onBack }) {
   const {
-    graphState,
-    loading,
-    isStreaming,
-    error,
-    activeStepId,
-    streamingText,
-    pendingInterrupt,
-    threadId,
-    initiateTrip,
-    submitIntervention,
-    resetStore,
+    graphState, loading, isStreaming, error, activeStepId,
+    pendingInterrupt, threadId, initiateTrip, submitIntervention, resetStore,
   } = useTripStore();
+  const { profile } = useProfileStore();
 
   const [form, setForm] = useState({
-    place: "",
-    num_people: 1,
-    days: 3,
-    month: "",
-    year: String(new Date().getFullYear()),
+    origin: '', place: '', num_people: 1, days: 3,
+    month: '', year: String(new Date().getFullYear()),
   });
 
-  // Navigation is owned by App now: the dashboard decides whether we arrive
-  // here with a rehydrated thread or a blank slate, so the planner no longer
-  // restores anything on mount.
+  // Ranked by actual use, so the top chip is normally home. Suggested rather
+  // than prefilled — the origin genuinely changes between trips.
+  const originSuggestions = profile?.stats?.frequent_origins || [];
 
   const handleStart = (e) => {
     e.preventDefault();
-    // Collapse the month/year pair into the single string the graph and every
-    // downstream prompt expect ("December 2026"). Empty month => unspecified.
     const { month, year, ...rest } = form;
-    initiateTrip({
-      ...rest,
-      time_of_year: month ? `${month} ${year}`.trim() : "",
-    });
+    initiateTrip({ ...rest, time_of_year: month ? `${month} ${year}` : '' });
   };
 
-  const handleHitlSubmit = (value) => {
-    if (!value) return;
-    submitIntervention(value);
-  };
+  const sections = graphState?.sections?.reduce((acc, s) => {
+    acc[s.tool_name] = s.output;
+    return acc;
+  }, {}) || {};
 
-  const sectionsMap =
-    graphState?.sections?.reduce((acc, item) => {
-      acc[item.tool_name] = item.output;
-      return acc;
-    }, {}) || {};
-
-  const isAborted = graphState?.trip_possible === "no";
-  const isComplete = graphState?.current_step === "completed";
+  const isAborted = graphState?.trip_possible === 'no';
+  const isComplete = graphState?.current_step === 'completed';
   const busy = loading || isStreaming;
+  const showForm = !graphState && !busy && !pendingInterrupt && !threadId;
+  const showRail = busy || (graphState && !isAborted) || !!pendingInterrupt;
 
-  // Show the setup form only when there is genuinely nothing in flight.
-  const showSetupForm = !graphState && !busy && !pendingInterrupt && !threadId;
-  const showTrace = busy || (graphState && !isComplete && !isAborted) || !!pendingInterrupt;
+  // Say which stage is running instead of dumping raw model output. The token
+  // stream was debug scaffolding — mid-generation JSON and half-formed prose
+  // read as the app malfunctioning.
+  const runningLabel = {
+    router: 'Working out where you want to go…',
+    hitl_terrain_prompt: 'Finding regions that match…',
+    hitl_region_prompt: 'Finding places to consider…',
+    feasibility_check: 'Checking the trip is feasible…',
+    researching: 'Researching weather, safety and local conditions…',
+    hitl_transport_prompt: 'Working out how to get you there…',
+    hitl_accommodation_prompt: 'Looking for places to stay…',
+    hitl_food_prompt: 'Finding how you might eat…',
+    hitl_activities_prompt: 'Putting together things to do…',
+    synthesizing: 'Writing your itinerary…',
+  }[activeStepId] || 'Working on your trip…';
 
-  const currentTraceId = isComplete
-    ? "completed"
-    : pendingInterrupt?.step || activeStepId || graphState?.current_step || (busy ? "router" : null);
+  const railId = isComplete
+    ? 'completed'
+    : pendingInterrupt?.step || activeStepId || graphState?.current_step ||
+      (busy ? 'router' : null);
 
+  const selections = graphState?.selections || {};
+  const transport = selections.transport || {};
+  const budget = budgetBreakdown(selections, graphState?.days);
+  // Drop the model's redundant budget table before rendering the plan.
+  const plan = isComplete ? stripBudgetSection(sections.itinerary?.plan) : '';
+  const days = plan ? parseDays(plan) : [];
 
   return (
-    <div className="tp-root">
-      <div className="tp-shell">
-        <header className="tp-header">
-          <div className="tp-title-group">
-            <button className="tp-back-link" onClick={onBack}>
-              ← Dashboard
-            </button>
-            <h1>Trip Blueprint Engine</h1>
-            <p className="tp-subheading">
-              LangGraph automated pipelines accompanied by runtime human checkpoints
-            </p>
-          </div>
-          <div className="tp-badge-wrapper">
-            <span
-              className={`tp-status-chip ${busy ? "is-loading" : graphState ? "is-idle" : "is-ready"}`}
-            >
-              {busy ? "○ running" : graphState ? "○ instance idle" : "○ system ready"}
-            </span>
-          </div>
-        </header>
+    <div className="tp-shell fade-in">
+      {showForm ? (
+        <>
+          <button className="tp-link-btn" onClick={onBack} style={{ marginBottom: 14 }}>
+            ← Back to dashboard
+          </button>
+          <h1 className="tp-h1">Plan a new trip</h1>
+          <p className="tp-sub" style={{ marginBottom: 28 }}>
+            Tell the agent where you're headed — it researches the rest.
+          </p>
 
-        {error && (
-          <div className="tp-error">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
-              <line x1="12" y1="9" x2="12" y2="13"></line>
-              <line x1="12" y1="17" x2="12.01" y2="17"></line>
-            </svg>
-            <span>
-              <strong>Runtime Alert:</strong> {error}
-            </span>
-          </div>
-        )}
-
-        <div className={`tp-grid ${showTrace ? "has-trace" : "full-width"}`}>
-          <main className="tp-main">
-            {/* Setup form */}
-            {showSetupForm && (
-              <div className="tp-panel fade-in">
-                <div className="tp-panel-header">
-                  <h3>Configure Your Expedition</h3>
-                  <p>Declare details to invoke real-time tool research paths.</p>
-                </div>
-                <form onSubmit={handleStart} className="tp-form-layout">
-                  <div className="tp-field">
-                    <label>Target Destination</label>
-                    <input
-                      className="tp-input"
-                      type="text"
-                      placeholder="e.g., Paris, Tokyo, Himalayas…"
-                      value={form.place}
-                      onChange={(e) => setForm({ ...form, place: e.target.value })}
-                      required
-                    />
-                  </div>
-                  <div className="tp-row">
-                    <div className="tp-field">
-                      <label>Explorers Count</label>
-                      <input
-                        className="tp-input"
-                        type="number"
-                        min="1"
-                        value={form.num_people}
-                        onChange={(e) =>
-                          setForm({ ...form, num_people: parseInt(e.target.value) || 1 })
-                        }
-                      />
-                    </div>
-                    <div className="tp-field">
-                      <label>Duration (Days)</label>
-                      <input
-                        className="tp-input"
-                        type="number"
-                        min="1"
-                        value={form.days}
-                        onChange={(e) =>
-                          setForm({ ...form, days: parseInt(e.target.value) || 1 })
-                        }
-                      />
-                    </div>
-                  </div>
-                  <div className="tp-row">
-                    <div className="tp-field">
-                      <label>Time of Year</label>
-                      <select
-                        className="tp-input"
-                        value={form.month}
-                        onChange={(e) => setForm({ ...form, month: e.target.value })}
-                      >
-                        <option value="">Flexible / not sure</option>
-                        {MONTHS.map((m) => (
-                          <option key={m} value={m}>{m}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="tp-field">
-                      <label>Year</label>
-                      <select
-                        className="tp-input"
-                        value={form.year}
-                        onChange={(e) => setForm({ ...form, year: e.target.value })}
-                        disabled={!form.month}
-                      >
-                        {YEARS.map((y) => (
-                          <option key={y} value={y}>{y}</option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-                  <button type="submit" className="tp-btn tp-btn-primary" disabled={busy}>
-                    Compile Strategic Plan
-                  </button>
-                </form>
-              </div>
-            )}
-
-            {/* Live streaming panel — previously streamingText was collected but
-                never rendered anywhere. */}
-            {busy && (
-              <div className="tp-loading-panel">
-                <div className="tp-spinner"></div>
-                <p>Allocating graph resources and executing the agent pipeline…</p>
-                {streamingText && (
-                  <pre className="tp-stream-text">{streamingText.slice(-1200)}</pre>
-                )}
-              </div>
-            )}
-
-            {/* HITL — all prompt shapes handled by one component */}
-            {!busy && pendingInterrupt && (
-              <HitlCard
-                interrupt={pendingInterrupt}
-                onSubmit={handleHitlSubmit}
-                disabled={busy}
+          <form onSubmit={handleStart} className="tp-auth-form" style={{ maxWidth: 520 }}>
+            <div className="tp-field">
+              <label htmlFor="origin">Starting from</label>
+              <input
+                id="origin"
+                className="tp-input"
+                list="tp-origins"
+                placeholder="e.g. Jaipur"
+                value={form.origin}
+                onChange={(e) => setForm({ ...form, origin: e.target.value })}
+                required
               />
-            )}
-
-            {/* Choices made so far, visible while the plan is still forming */}
-            {!busy && Object.keys(graphState?.selections || {}).length > 0 && !isComplete && (
-              <div className="tp-selections-panel">
-                <h4 className="tp-section-title">Your choices so far</h4>
-                <ul className="tp-selections-list">
-                  {Object.entries(graphState.selections).map(([name, opt]) => (
-                    <li key={name}>
-                      <span className="tp-sel-name">{name}</span>
-                      <span className="tp-sel-label">{opt.label}</span>
-                      <span className="tp-sel-cost">{opt.cost}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            {/* Conversation memory for this thread */}
-            {!busy && graphState?.messages?.length > 0 && (
-              <details className="tp-memory-panel">
-                <summary>Thread memory · {graphState.messages.length} turns</summary>
-                <ul className="tp-memory-list">
-                  {graphState.messages.map((m, i) => (
-                    <li key={i} className={`tp-memory-item role-${m.role}`}>
-                      <span className="tp-memory-role">{m.role}</span>
-                      <span className="tp-memory-text">{m.content}</span>
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-
-            {graphState && !busy && (
-              <div className="tp-workspace">
-                {isAborted && (
-                  <div className="tp-abort-card fade-in">
-                    <div className="tp-abort-banner">✕ Route Assessment Rejected</div>
-                    <div className="tp-abort-body">
-                      <p>{graphState.reason}</p>
-                      <button className="tp-btn tp-btn-secondary" onClick={resetStore}>
-                        Restart Session
+              {originSuggestions.length > 0 && (
+                <>
+                  <datalist id="tp-origins">
+                    {originSuggestions.map((o) => <option key={o} value={o} />)}
+                  </datalist>
+                  <div className="tp-chips">
+                    <span>Recent:</span>
+                    {originSuggestions.slice(0, 3).map((o) => (
+                      <button
+                        key={o}
+                        type="button"
+                        className="tp-chip-btn"
+                        onClick={() => setForm({ ...form, origin: o })}
+                      >
+                        {o}
                       </button>
-                    </div>
+                    ))}
                   </div>
-                )}
+                </>
+              )}
+            </div>
 
-                {isComplete && (
-                  <div className="tp-results-view fade-in">
-                    <div className="tp-results-header-block">
-                      <div>
-                        <h2>{graphState.place}</h2>
-                        <span className="tp-geo-tag">
-                          {graphState.region || "Identified bounds"} ·{" "}
-                          {graphState.terrain || "Standard landscape"}
-                        </span>
-                      </div>
-                      <button className="tp-btn tp-btn-secondary" onClick={resetStore}>
-                        Plan Another Trip
-                      </button>
-                    </div>
+            <div className="tp-field">
+              <label htmlFor="place">Destination</label>
+              <input
+                id="place"
+                className="tp-input"
+                placeholder="e.g. Kyoto, Europe, snowy mountains"
+                value={form.place}
+                onChange={(e) => setForm({ ...form, place: e.target.value })}
+                required
+              />
+            </div>
 
-                    {sectionsMap.media?.image_url && (
-                      <div className="tp-hero-wrapper">
-                        <img
-                          className="tp-hero-image"
-                          src={sectionsMap.media.image_url}
-                          alt={`View of ${graphState.place}`}
-                        />
-                        <div className="tp-hero-overlay"></div>
-                      </div>
-                    )}
-
-                    <div className="tp-dashboard-row">
-                      <div className="tp-dashboard-card metric-weather">
-                        <div className="tp-card-header-icon">
-                          <h5>Live Weather Outlook</h5>
-                          <span className="tp-icon-emoji" title="Weather">🌤️</span>
-                        </div>
-                        <div className="tp-card-content">
-                          <p className="tp-weather-text">
-                            {sectionsMap.weather?.forecast || "Metrics cached."}
-                          </p>
-                        </div>
-                      </div>
-
-                      {graphState.budget_choice !== "Custom" && (
-                        <div className="tp-dashboard-card metric-budget">
-                          <div className="tp-card-header-icon">
-                            <h5 style={{ color: "var(--accent-green)" }}>Estimated Trip Cost</h5>
-                            <span className="tp-icon-emoji" title="Budget">💳</span>
-                          </div>
-                          <div className="tp-card-content tp-cost-breakdown">
-                            <div className="tp-cost-row">
-                              <span className="tp-cost-label">Transit:</span>
-                              <span className="tp-cost-value">
-                                {sectionsMap.transportation?.estimated_cost || "N/A"}
-                              </span>
-                            </div>
-                            <div className="tp-cost-row">
-                              <span className="tp-cost-label">Lodging:</span>
-                              <span className="tp-cost-value">
-                                {sectionsMap.accommodation?.estimated_cost_per_night || "N/A"}
-                              </span>
-                            </div>
-                            <div className="tp-cost-divider"></div>
-                            <p className="tp-cost-disclaimer">
-                              *Lodging rate is per night (Total: {graphState.days} days)
-                            </p>
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="tp-dashboard-card metric-safety">
-                        <div className="tp-card-header-icon">
-                          <h5>Security &amp; Clearances</h5>
-                          <span className="tp-icon-emoji" title="Security">🛡️</span>
-                        </div>
-                        <div className="tp-card-content tp-safety-breakdown">
-                          <div className="tp-safety-row">
-                            <span className="tp-safety-label">Status:</span>
-                            <span
-                              className="tp-safety-value"
-                              style={{
-                                color: sectionsMap.safety?.risk_level
-                                  ?.toLowerCase()
-                                  .includes("high")
-                                  ? "var(--accent-red)"
-                                  : "var(--text-primary)",
-                              }}
-                            >
-                              {sectionsMap.safety?.risk_level || "Data unavailable"}
-                            </span>
-                          </div>
-                          <div className="tp-safety-row tp-permit-sub">
-                            <span className="tp-safety-label">Permits:</span>
-                            <span className="tp-safety-value">
-                              {sectionsMap.safety?.permits_required || "Unknown"}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {sectionsMap.vlogs?.vlog_links?.length > 0 && (
-                        <div className="tp-dashboard-card metric-vlogs">
-                          <div className="tp-card-header-icon">
-                            <h5>Curated Video Logs</h5>
-                            <span className="tp-icon-emoji" title="Videos">🎥</span>
-                          </div>
-                          <div className="tp-card-content">
-                            <div className="tp-vlog-grid">
-                              {sectionsMap.vlogs.vlog_links.map((link, idx) => {
-                                const videoId = extractYouTubeId(link);
-                                if (!videoId) return null;
-                                return (
-                                  <div key={idx} className="tp-iframe-container">
-                                    <iframe
-                                      src={`https://www.youtube.com/embed/${videoId}?rel=0`}
-                                      title={`Travel Vlog ${idx + 1}`}
-                                      frameBorder="0"
-                                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                                      allowFullScreen
-                                    ></iframe>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {sectionsMap.news?.latest_news?.length > 0 && (
-                        <div className="tp-dashboard-card metric-news">
-                          <div className="tp-card-header-icon">
-                            <h5>Real-Time Context</h5>
-                            <span className="tp-icon-emoji" title="News">📰</span>
-                          </div>
-                          <div className="tp-card-content">
-                            <ul className="tp-news-bullet-list">
-                              {sectionsMap.news.latest_news.map((snippet, idx) => (
-                                <li key={idx}>
-                                  <span className="tp-bullet-icon">⚡</span>
-                                  <span>
-                                    {snippet.length > 90 ? `${snippet.substring(0, 90)}…` : snippet}
-                                  </span>
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Phase 3: every budget now produces ONE itinerary built
-                        from the traveller's own picks. The old three-column
-                        Custom matrix is gone — under "Custom" the user mixes
-                        tiers per section instead of choosing a whole plan. */}
-                    <div className="tp-single-tier-view">
-                      <h4 className="tp-section-title">
-                        Your selections
-                        {graphState.time_of_year ? ` · ${graphState.time_of_year}` : ""}
-                      </h4>
-                      <div className="tp-table-wrapper">
-                        <table className="tp-table">
-                          <thead>
-                            <tr>
-                              <th>Section</th>
-                              <th>Your choice</th>
-                              <th>Tier</th>
-                              <th>Cost</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {Object.entries(graphState.selections || {}).map(
-                              ([name, opt]) => (
-                                <tr key={name}>
-                                  <td><strong>{name[0].toUpperCase() + name.slice(1)}</strong></td>
-                                  <td>
-                                    {opt.label}
-                                    {opt.mode ? ` · ${opt.mode}` : ""}
-                                    <div className="tp-sel-detail">{opt.detail}</div>
-                                  </td>
-                                  <td>
-                                    <span className={`tp-option-tier tier-${(opt.tier || "").toLowerCase()}`}>
-                                      {opt.tier}
-                                    </span>
-                                  </td>
-                                  <td>
-                                    <span className="tp-table-cost-tag">{opt.cost}</span>
-                                  </td>
-                                </tr>
-                              ),
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
-
-                      {sectionsMap.itinerary?.plan && (
-                        <div className="tp-itinerary-output-panel">
-                          <h4>Day-by-Day Strategic Schedule Blueprint</h4>
-                          <div className="tp-markdown-content">
-                            <ReactMarkdown>{sectionsMap.itinerary.plan}</ReactMarkdown>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
+            <div className="tp-row">
+              <div className="tp-field">
+                <label htmlFor="people">Travellers</label>
+                <input
+                  id="people" className="tp-input" type="number" min="1"
+                  value={form.num_people}
+                  onChange={(e) =>
+                    setForm({ ...form, num_people: parseInt(e.target.value) || 1 })}
+                />
               </div>
-            )}
-          </main>
+              <div className="tp-field">
+                <label htmlFor="days">Days</label>
+                <input
+                  id="days" className="tp-input" type="number" min="1"
+                  value={form.days}
+                  onChange={(e) => setForm({ ...form, days: parseInt(e.target.value) || 1 })}
+                />
+              </div>
+            </div>
 
-          {showTrace && (
-            <aside className="tp-sidebar fade-in">
-              <AgentTrace activeId={currentTraceId} isAborted={isAborted} />
-            </aside>
+            <div className="tp-row">
+              <div className="tp-field">
+                <label htmlFor="month">Month</label>
+                <select
+                  id="month" className="tp-input" value={form.month}
+                  onChange={(e) => setForm({ ...form, month: e.target.value })}
+                >
+                  <option value="">Flexible</option>
+                  {MONTHS.map((m) => <option key={m} value={m}>{m}</option>)}
+                </select>
+              </div>
+              <div className="tp-field">
+                <label htmlFor="year">Year</label>
+                <select
+                  id="year" className="tp-input" value={form.year} disabled={!form.month}
+                  onChange={(e) => setForm({ ...form, year: e.target.value })}
+                >
+                  {YEARS.map((y) => <option key={y} value={y}>{y}</option>)}
+                </select>
+              </div>
+            </div>
+
+            {error && <div className="tp-alert">{error}</div>}
+
+            <button type="submit" className="tp-btn tp-btn-primary" disabled={busy}>
+              Start planning →
+            </button>
+          </form>
+        </>
+      ) : (
+        <>
+          <div className="tp-run-head">
+            <div>
+              <button className="tp-link-btn" onClick={onBack}>← Back to dashboard</button>
+              <h1 className="tp-h1" style={{ marginTop: 6 }}>
+                {graphState?.place || 'Planning'}
+                {graphState?.origin ? ` · from ${graphState.origin}` : ''}
+              </h1>
+            </div>
+            <span className={`tp-chip ${busy ? 'is-running' : ''}`}>
+              {busy ? '● running' : isComplete ? 'complete' : 'waiting on you'}
+            </span>
+          </div>
+
+          {showRail && <ProgressRail activeId={railId} isAborted={isAborted} />}
+
+          {error && <div className="tp-alert" style={{ marginBottom: 20 }}>{error}</div>}
+
+          {busy && (
+            <div className="tp-loading">
+              <div className="tp-spinner" />
+              <p className="tp-sub">{runningLabel}</p>
+            </div>
           )}
-        </div>
-      </div>
+
+          {!busy && pendingInterrupt && (
+            <HitlCard
+              interrupt={pendingInterrupt}
+              onSubmit={(v) => v && submitIntervention(v)}
+              disabled={busy}
+            />
+          )}
+
+          {!busy && isAborted && (
+            <div className="tp-empty">
+              <div className="tp-empty-icon">✕</div>
+              <h3>This trip isn't feasible right now</h3>
+              <p>{graphState.reason}</p>
+              <button className="tp-btn tp-btn-primary" onClick={resetStore}>
+                Try a different destination
+              </button>
+            </div>
+          )}
+
+          {/* Choices so far, while the plan is still forming */}
+          {!busy && !isComplete && Object.keys(selections).length > 0 && (
+            <div style={{ marginTop: 28 }}>
+              <p className="tp-section-label">Your choices so far</p>
+              <div className="tp-table-wrap">
+                <table className="tp-table">
+                  <tbody>
+                    {Object.entries(selections).map(([name, opt]) => (
+                      <tr key={name}>
+                        <td style={{ width: 140, textTransform: 'capitalize' }}>{name}</td>
+                        <td>{opt.label}</td>
+                        <td className="tp-table-cost">{opt.cost}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {!busy && isComplete && (
+            <div className="fade-in tp-results">
+              <div className="tp-results-head">
+                <div>
+                  <h2 className="tp-h2">{graphState.place}</h2>
+                  <p className="tp-sub">
+                    {[graphState.region, graphState.terrain, graphState.time_of_year]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                </div>
+                <button className="tp-btn tp-btn-ghost" onClick={resetStore}>
+                  Plan another trip
+                </button>
+              </div>
+
+              {sections.media?.image_url && (
+                <img
+                  className="tp-hero"
+                  src={sections.media.image_url}
+                  alt={`View of ${graphState.place}`}
+                />
+              )}
+
+              {/* Budget summary — stacked bar + legend (replaces the old
+                  4-column selections table). Amounts computed from the chosen
+                  options; per-night stays are multiplied out to trip totals. */}
+              {budget.total > 0 && (
+                <div className="tp-budget">
+                  <div className="tp-budget-head">
+                    <span className="tp-section-label" style={{ margin: 0 }}>
+                      Budget summary
+                    </span>
+                    <span className="tp-budget-total">
+                      {fmtMoney(budget.total)}
+                      <span className="tp-budget-total-note"> total est.</span>
+                    </span>
+                  </div>
+                  <div className="tp-budget-bar">
+                    {budget.parts.map(
+                      (p) =>
+                        p.pct > 0 && (
+                          <span
+                            key={p.key}
+                            style={{ width: `${p.pct}%`, background: p.color }}
+                          />
+                        ),
+                    )}
+                  </div>
+                  <div className="tp-budget-legend">
+                    {budget.parts.map((p) => (
+                      <div key={p.key} className="tp-budget-item">
+                        <span className="tp-budget-swatch" style={{ background: p.color }} />
+                        <div>
+                          <div className="tp-budget-value">{fmtMoney(p.value)}</div>
+                          <div className="tp-budget-label">{p.label}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Metric cards with icon chips */}
+              <div className="tp-metrics">
+                <div className="tp-metric">
+                  <div className="tp-metric-head">
+                    <span className="tp-metric-icon is-weather">☀</span>
+                    <span className="tp-metric-label">Weather</span>
+                  </div>
+                  <div className="tp-metric-body">
+                    {sections.weather?.forecast || 'No forecast available.'}
+                  </div>
+                </div>
+
+                <div className="tp-metric">
+                  <div className="tp-metric-head">
+                    <span className="tp-metric-icon is-safety">🛡</span>
+                    <span className="tp-metric-label">Safety</span>
+                  </div>
+                  <div className="tp-metric-body">
+                    {sections.safety?.risk_level || 'Unknown'}
+                    {sections.safety?.permits_required && (
+                      <div className="tp-table-note">{sections.safety.permits_required}</div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="tp-metric">
+                  <div className="tp-metric-head">
+                    <span className="tp-metric-icon is-transport">✈</span>
+                    <span className="tp-metric-label">Getting there</span>
+                  </div>
+                  <div className="tp-metric-body">
+                    {[transport.label, selections.accommodation?.label]
+                      .filter(Boolean)
+                      .join(' · ') || 'See itinerary'}
+                  </div>
+                </div>
+
+                {sections.news?.latest_news?.length > 0 && (
+                  <div className="tp-metric">
+                    <div className="tp-metric-head">
+                      <span className="tp-metric-icon is-news">📰</span>
+                      <span className="tp-metric-label">Local context</span>
+                    </div>
+                    <div className="tp-metric-body">
+                      <ul>
+                        {sections.news.latest_news.slice(0, 3).map((n, i) => (
+                          <li key={i}>{n.length > 100 ? `${n.slice(0, 100)}…` : n}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* What you selected — reintroduced summary of the four choices,
+                  with per-leg journeys and tier tags. */}
+              {Object.keys(selections).length > 0 && (
+                <>
+                  <p className="tp-section-label">What you selected</p>
+                  <div className="tp-table-wrap">
+                    <table className="tp-table">
+                      <thead>
+                        <tr>
+                          <th style={{ width: 120 }}>Section</th>
+                          <th>Choice</th>
+                          <th style={{ width: 80 }}>Tier</th>
+                          <th style={{ width: 110 }}>Cost</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {Object.entries(selections).map(([name, opt]) => (
+                          <tr key={name}>
+                            <td style={{ textTransform: 'capitalize' }}>{name}</td>
+                            <td>
+                              {opt.label}
+                              {opt.mode ? ` · ${opt.mode}` : ''}
+                              {opt.detail && <div className="tp-table-note">{opt.detail}</div>}
+                              {opt.legs?.length > 1 && (
+                                <ol className="tp-legs">
+                                  {opt.legs.map((leg, i) => (
+                                    <li key={i}>
+                                      <span className="tp-leg-route">
+                                        {leg.from_place} → {leg.to_place}
+                                      </span>
+                                      <span className="tp-leg-cost">{leg.cost}</span>
+                                      <span className="tp-leg-mode">{leg.mode}</span>
+                                    </li>
+                                  ))}
+                                </ol>
+                              )}
+                            </td>
+                            <td>
+                              {opt.tier && (
+                                <span className={`tp-option-tier tier-${opt.tier.toLowerCase()}`}>
+                                  {opt.tier}
+                                </span>
+                              )}
+                            </td>
+                            <td className="tp-table-cost">{opt.cost}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+
+              {sections.vlogs?.vlog_links?.length > 0 && (
+                <>
+                  <p className="tp-section-label">Watch before you go</p>
+                  <div className="tp-vlogs">
+                    {sections.vlogs.vlog_links.map((link, i) => {
+                      const id = extractYouTubeId(link);
+                      if (!id) return null;
+                      return (
+                        <div key={i} className="tp-vlog">
+                          <iframe
+                            src={`https://www.youtube.com/embed/${id}?rel=0`}
+                            title={`Travel vlog ${i + 1}`}
+                            allow="accelerometer; clipboard-write; encrypted-media; picture-in-picture"
+                            allowFullScreen
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+
+              {plan && (
+                <>
+                  <p className="tp-section-label">Day by day</p>
+                  {days.length > 0 ? (
+                    <div className="tp-days">
+                      {days.map((d, i) => (
+                        <div key={d.num} className="tp-day">
+                          {/* First day's spine is accent, the rest ink —
+                              matching the wireframe's lead-day emphasis. */}
+                          <div className={`tp-day-num ${i === 0 ? 'is-lead' : ''}`}>
+                            <span>DAY</span>
+                            <strong>{d.num}</strong>
+                          </div>
+                          <div className="tp-day-body">
+                            <div className="tp-day-title">{d.title}</div>
+                            <div className="tp-day-text">
+                              <ReactMarkdown>{d.body}</ReactMarkdown>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="tp-itinerary">
+                      <ReactMarkdown>{plan}</ReactMarkdown>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {!busy && graphState?.messages?.length > 0 && (
+            <details className="tp-memory" style={{ marginTop: 32 }}>
+              <summary>Conversation · {graphState.messages.length} turns</summary>
+              <ul className="tp-memory-list">
+                {graphState.messages.map((m, i) => (
+                  <li key={i} className={`tp-memory-item role-${m.role}`}>
+                    <span className="tp-memory-role">{m.role}</span>
+                    <span>{m.content}</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </>
+      )}
     </div>
   );
 }

@@ -100,10 +100,11 @@ a session and is proxied to Python.
 
 SSE events: `node`, `token`, `interrupt`, `error`, `state`.
 
-## Planning flow (phase 3)
+## Planning flow
 
 ```
 router → [terrain?] → [region?] → feasibility → budget
+       → route analysis (how does the origin actually connect?)
        → research (unattended: weather, safety, news, media)
        → transport   ─┐
        → accommodation │  each: generate options → PAUSE for your choice
@@ -137,6 +138,38 @@ per section** — once to build the options, again on resume, throwing the secon
 set away. Four sections meant four wasted calls per trip, and the regenerated
 options could differ from the ones you were looking at. Splitting them means the
 generator's output is checkpointed, and only the pause replays.
+
+## Origin & multi-leg journeys (phase 5)
+
+Every trip starts somewhere. The origin is asked fresh each time — it genuinely
+changes — but suggested from history, ranked by how often you've actually used
+each one, so your home city is normally the first chip.
+
+**`route_analysis` runs before transport options are generated**, and that order
+matters. Asked to invent transport options cold, a model will happily offer a
+"direct flight Jaipur → Paris" for a route with no such service. Establishing
+connectivity as its own structured step means the option generator is told the
+real shape of the journey and prices the legs that actually exist.
+
+When there's no direct service, each option becomes a complete door-to-door
+journey with every hop itemised:
+
+```
+Train to Delhi + flight                        Total $430
+  Jaipur → Delhi    Train     $30    5h
+  Delhi  → Paris    Flight   $400    9h
+```
+
+The origin→hub leg is a real cost and a real chunk of travel time, so it gets
+its own row in the option card, its own line in the itinerary's budget summary,
+and Day 1 of the plan accounts for it rather than treating it as a footnote.
+
+**Failure mode chosen deliberately:** if the connectivity call fails, it falls
+back to assuming a direct service. That degrades to the old single-leg behaviour
+instead of inventing a hub that may not exist.
+
+Origins feed long-term memory: `home_origin` is the most-used one, and it's
+injected into prompts as "usually departs from Jaipur (likely their home city)".
 
 ## Long-term memory (phase 4)
 
@@ -291,10 +324,11 @@ be counted repeatedly and skew every statistic.
 | `backend/test_sse.py` | 25 | Real graph → real SSE emitter → a port of the frontend's parser; every field the UI reads |
 | `backend/test_phase3.py` | 44 | Four-stage selection HITL, time-of-year propagation, Custom tier-mixing, agent-pick, malformed resume values, one-generation-per-section |
 | `backend/test_phase4.py` | 49 | Archetype thresholds, stat derivation, prompt injection, truthful fit notes, cold start, cross-user isolation |
+| `backend/test_phase5.py` | 37 | Hub routing, per-leg costs, direct-route path, missing origin, origin learning, thread isolation |
 | `api/test_proxy.mjs` | 20 | Auth gating, identity injection, spoofed-header rejection, **SSE arrives incrementally** |
 
 ```bash
-cd backend && python test_graph.py && python test_sse.py && python test_phase3.py && python test_phase4.py
+cd backend && python test_graph.py && python test_sse.py && python test_phase3.py && python test_phase4.py && python test_phase5.py
 cd api && node test_proxy.mjs
 ```
 
@@ -306,5 +340,6 @@ live-feedback UX, so content-only assertions would pass on broken code.
 Both suites stub the LLM and tools, so they need no API keys and no network.
 On Python 3.10 they install a shim that emulates 3.11's context propagation;
 production code is untouched by it.
-#   T r i p - P l a n n e r - A g e n t  
+#   T r i p - P l a n n e r - A g e n t 
+ 
  

@@ -90,6 +90,7 @@ THREADS_DDL = (
         id            BIGSERIAL PRIMARY KEY,
         user_id       TEXT NOT NULL,
         thread_id     TEXT NOT NULL UNIQUE,
+        origin        TEXT,
         place         TEXT,
         region        TEXT,
         days          INTEGER,
@@ -99,6 +100,12 @@ THREADS_DDL = (
         selections    JSONB NOT NULL DEFAULT '{}'::jsonb,
         completed_at  TIMESTAMPTZ NOT NULL DEFAULT now()
     )
+    """,
+    # Phase 5 added `origin`. ADD COLUMN IF NOT EXISTS is additive and safe to
+    # re-run, so existing history survives -- unlike the phase 2 user_id
+    # migration, nothing here needs deleting.
+    """
+    ALTER TABLE trip_history ADD COLUMN IF NOT EXISTS origin TEXT
     """,
     """
     CREATE INDEX IF NOT EXISTS trip_history_user_idx
@@ -273,13 +280,14 @@ class Persistence:
             await conn.execute(
                 """
                 INSERT INTO trip_history
-                    (user_id, thread_id, place, region, days, num_people,
+                    (user_id, thread_id, origin, place, region, days, num_people,
                      time_of_year, budget_choice, selections)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (thread_id) DO NOTHING
                 """,
                 (
                     user_id, thread_id,
+                    values.get("origin"),
                     values.get("place"), values.get("region"),
                     values.get("days"), values.get("num_people"),
                     values.get("time_of_year"), values.get("budget_choice"),
@@ -291,7 +299,7 @@ class Persistence:
         async with self.pool.connection() as conn:
             cur = await conn.execute(
                 """
-                SELECT place, region, days, num_people, time_of_year,
+                SELECT origin, place, region, days, num_people, time_of_year,
                        budget_choice, selections, completed_at
                   FROM trip_history
                  WHERE user_id = %s

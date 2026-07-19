@@ -1,5 +1,5 @@
-// Superseded by Dashboard.jsx in phase 2 — the trip list now lives on the
-// personalized dashboard instead of a sidebar. Nothing imports this file.
+// Superseded by the wireframe redesign. Nothing imports this file.
+// (AgentTrace -> ProgressRail, ThreadSidebar/ProfilePanel -> Dashboard/ProfilePage.)
 // Safe to delete.
 export default function ThreadSidebar() {
   return null;

@@ -2,32 +2,41 @@ import React, { useEffect, useState } from 'react';
 import './App.css';
 import { useAuthStore } from './store/useAuthStore';
 import { useTripStore } from './store/useTripStore';
+import { useProfileStore } from './store/useProfileStore';
+import { useThemeStore } from './store/useThemeStore';
 import AuthPage from './components/AuthPage';
 import Dashboard from './components/Dashboard';
 import Planner from './components/Planner';
+import ProfilePage from './components/ProfilePage';
+import TopNav from './components/TopNav';
 
 /**
- * App shell and router.
+ * Shell and router.
  *
- * Three states: checking the session, signed out, signed in. Signed-in users
- * see either the dashboard or the planner — deliberately kept as local state
- * rather than a router dependency, since there are only two views.
+ * Views: trips (dashboard) · planner · profile. Kept as local state rather
+ * than pulling in a router — there are three destinations and no deep links.
  */
 export default function App() {
-  const { user, ready, bootstrap } = useAuthStore();
-  const { openThread, resetStore } = useTripStore();
-  const [view, setView] = useState('dashboard');
+  const { user, ready, bootstrap, logout } = useAuthStore();
+  const { openThread, resetStore, clearSessionData } = useTripStore();
+  const { clearProfile } = useProfileStore();
+  const initTheme = useThemeStore((s) => s.init);
+  const [view, setView] = useState('trips');
 
-  // Ask the server whether a cookie session exists. Until this resolves we
-  // render nothing meaningful, so signed-in users never see a login flash.
+  // Theme first so the correct palette is applied before anything renders.
+  useEffect(() => {
+    initTheme();
+  }, [initTheme]);
+
+  // Ask the server whether a cookie session exists. Until it answers we can't
+  // distinguish "signed out" from "not checked yet", and rendering the login
+  // screen too early flashes it at signed-in users.
   useEffect(() => {
     bootstrap();
   }, [bootstrap]);
 
-  // Landing on the dashboard after signing out should not keep the previous
-  // view around.
   useEffect(() => {
-    if (!user) setView('dashboard');
+    if (!user) setView('trips');
   }, [user]);
 
   if (!ready) {
@@ -41,8 +50,16 @@ export default function App() {
 
   if (!user) return <AuthPage />;
 
+  const handleSignOut = async () => {
+    await logout();
+    // Neither the previous user's trips nor their travel profile should be
+    // visible to whoever signs in next on this machine.
+    clearSessionData();
+    clearProfile();
+  };
+
   const handleNewTrip = () => {
-    resetStore(); // blank slate: no leftover thread from a previous trip
+    resetStore(); // blank slate — no leftover thread from a previous trip
     setView('planner');
   };
 
@@ -51,9 +68,19 @@ export default function App() {
     await openThread(threadId);
   };
 
-  if (view === 'planner') {
-    return <Planner onBack={() => setView('dashboard')} />;
-  }
+  const handleNavigate = (next) => {
+    if (next === 'trips') resetStore();
+    setView(next);
+  };
 
-  return <Dashboard onNewTrip={handleNewTrip} onOpenTrip={handleOpenTrip} />;
+  return (
+    <>
+      <TopNav view={view} onNavigate={handleNavigate} onSignOut={handleSignOut} />
+      {view === 'planner' && <Planner onBack={() => handleNavigate('trips')} />}
+      {view === 'profile' && <ProfilePage />}
+      {view === 'trips' && (
+        <Dashboard onNewTrip={handleNewTrip} onOpenTrip={handleOpenTrip} />
+      )}
+    </>
+  );
 }

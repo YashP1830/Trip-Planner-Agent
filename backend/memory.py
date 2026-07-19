@@ -64,6 +64,7 @@ def compute_stats(trips: List[Dict[str, Any]]) -> Dict[str, Any]:
     budget_counts: Counter = Counter()
     season_counts: Counter = Counter()
     destinations: List[str] = []
+    origin_counts: Counter = Counter()
     total_days = 0
     total_people = 0
 
@@ -84,6 +85,8 @@ def compute_stats(trips: List[Dict[str, Any]]) -> Dict[str, Any]:
             season_counts[str(trip["time_of_year"]).split()[0]] += 1
         if trip.get("place"):
             destinations.append(trip["place"])
+        if trip.get("origin"):
+            origin_counts[trip["origin"]] += 1
 
         total_days += int(trip.get("days") or 0)
         total_people += int(trip.get("num_people") or 0)
@@ -98,6 +101,10 @@ def compute_stats(trips: List[Dict[str, Any]]) -> Dict[str, Any]:
         "budget_choices": dict(budget_counts),
         "favourite_months": [s for s, _ in season_counts.most_common(3)],
         "destinations": destinations[-10:],          # most recent 10
+        # Ordered by frequency: the top entry is almost always home, and it is
+        # what the new-trip form suggests first.
+        "frequent_origins": [o for o, _ in origin_counts.most_common(5)],
+        "home_origin": (origin_counts.most_common(1)[0][0] if origin_counts else None),
         "avg_trip_days": round(total_days / n, 1) if n else 0,
         "avg_group_size": round(total_people / n, 1) if n else 0,
         "solo_traveller": bool(n and (total_people / n) < 1.5),
@@ -142,6 +149,9 @@ def profile_prompt_block(profile: Optional[Dict[str, Any]]) -> str:
             lines.append("Usually travels solo.")
         if stats.get("destinations"):
             lines.append(f"Previously planned: {', '.join(stats['destinations'])}.")
+        if stats.get("home_origin"):
+            lines.append(f"Usually departs from {stats['home_origin']} "
+                         f"(likely their home city).")
 
     if profile.get("narrative"):
         lines.append(f"Travel style summary: {profile['narrative']}")
