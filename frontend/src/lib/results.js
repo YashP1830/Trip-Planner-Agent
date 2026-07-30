@@ -8,6 +8,22 @@ export function parseAmount(cost) {
 }
 
 /**
+ * Sniff the currency the model actually quoted, so the budget card doesn't
+ * slap a "$" on rupee amounts. Reads whatever symbol/word appears in the
+ * selection cost strings; defaults to "$" only when nothing is found.
+ */
+export function detectCurrency(selections) {
+  const blob = Object.values(selections || {})
+    .map((o) => String(o?.cost || ''))
+    .join(' ');
+  if (/₹|\bINR\b|\brs\.?\b|rupee/i.test(blob)) return '₹';
+  if (/€|\bEUR\b/i.test(blob)) return '€';
+  if (/£|\bGBP\b/i.test(blob)) return '£';
+  if (/¥|\bJPY\b/i.test(blob)) return '¥';
+  return '$';
+}
+
+/**
  * Roll the four selections up into the three budget buckets the summary shows.
  *
  * Per-night accommodation is multiplied out by nights so the bar reflects the
@@ -31,6 +47,7 @@ export function budgetBreakdown(selections, days) {
   return {
     total,
     nights,
+    symbol: detectCurrency(sel),
     stayPerNight: perNight,
     parts: [
       { key: 'transport', label: 'Transport', value: transport, pct: pct(transport), color: 'var(--accent)' },
@@ -40,8 +57,8 @@ export function budgetBreakdown(selections, days) {
   };
 }
 
-export function fmtMoney(n) {
-  return `$${Math.round(n).toLocaleString()}`;
+export function fmtMoney(n, symbol = '$') {
+  return `${symbol}${Math.round(n).toLocaleString()}`;
 }
 
 /**

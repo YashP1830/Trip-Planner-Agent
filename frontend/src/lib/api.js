@@ -73,8 +73,8 @@ export async function apiFetch(path, options = {}, { retry = true } = {}) {
   return res;
 }
 
-export async function apiJson(path, options = {}) {
-  const res = await apiFetch(path, options);
+export async function apiJson(path, options = {}, cfg = {}) {
+  const res = await apiFetch(path, options, cfg);
   let body = null;
   try {
     body = await res.json();

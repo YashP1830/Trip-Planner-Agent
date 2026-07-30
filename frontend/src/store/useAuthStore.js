@@ -12,7 +12,7 @@ export const useAuthStore = create((set, get) => ({
 
   bootstrap: async () => {
     try {
-      const { user } = await apiJson('/api/auth/me');
+      const { user } = await apiJson('/api/auth/me', {}, { retry: false });
       set({ user, ready: true });
     } catch {
       set({ user: null, ready: true });
@@ -25,7 +25,7 @@ export const useAuthStore = create((set, get) => ({
       const { user } = await apiJson('/api/auth/register', {
         method: 'POST',
         body: JSON.stringify({ email, password, name }),
-      });
+      }, { retry: false });
       set({ user, submitting: false });
       return true;
     } catch (err) {
@@ -43,7 +43,7 @@ export const useAuthStore = create((set, get) => ({
       const { user } = await apiJson('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({ email, password }),
-      });
+      }, { retry: false });
       set({ user, submitting: false });
       return true;
     } catch (err) {
@@ -57,7 +57,7 @@ export const useAuthStore = create((set, get) => ({
 
   logout: async () => {
     try {
-      await apiJson('/api/auth/logout', { method: 'POST' });
+      await apiJson('/api/auth/logout', { method: 'POST' }, { retry: false });
     } catch {
       /* clear locally regardless */
     }

@@ -1,4 +1,5 @@
 import asyncio
+import warnings
 import hmac
 import json
 import os
@@ -386,3 +387,5 @@ async def profile_history(user_id: str = Depends(require_internal)):
 @app.get("/api/health")
 async def health():
     return {"ok": GRAPH is not None}
+
+warnings.filterwarnings("ignore", message=".*PydanticSerializationUnexpectedValue.*")

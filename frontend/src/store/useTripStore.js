@@ -136,7 +136,24 @@ export const useTripStore = create((set, get) => ({
   submitIntervention: async (value) => {
     const { threadId } = get();
     if (!threadId || !value) return;
-    set({ error: null, isStreaming: true, pendingInterrupt: null });
+    // Advance the stage label optimistically. Otherwise, between clicking
+    // "choose hotel" and the next node emitting, the loading text still reads
+    // "Looking for places to stay…" — describing the step you just finished.
+    // NEXT_STEP maps the step you answered to the one about to run.
+    const NEXT_STEP = {
+      hitl_budget_prompt: 'researching',
+      hitl_transport_prompt: 'hitl_accommodation_prompt',
+      hitl_accommodation_prompt: 'hitl_food_prompt',
+      hitl_food_prompt: 'hitl_activities_prompt',
+      hitl_activities_prompt: 'synthesizing',
+    };
+    const next = NEXT_STEP[get().pendingInterrupt?.step];
+    set({
+      error: null,
+      isStreaming: true,
+      pendingInterrupt: null,
+      ...(next ? { activeStepId: next } : {}),
+    });
 
     try {
       const res = await apiStream('/api/trip/continue', {

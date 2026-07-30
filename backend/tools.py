@@ -230,22 +230,29 @@ def get_current_news(place: str) -> str:
         search = GoogleSearch(params)
         results = search.get_dict()
         
-        news_snippets = []
-        # SerpApi parses the news carousel into a clean list
-        for news in results.get("news_results", [])[:3]:
+        items = []
+        # Structured items so the UI can link each headline to its source and
+        # show the full snippet, rather than a pre-truncated joined string.
+        for news in results.get("news_results", [])[:4]:
             title = news.get("title", "")
-            snippet = news.get("snippet", "")
-            if title:
-                news_snippets.append(f"{title}: {snippet}")
-                
-        if not news_snippets:
-            news_snippets = ["No recent news alerts found for this region."]
-            
+            if not title:
+                continue
+            items.append({
+                "title": title,
+                "snippet": news.get("snippet", ""),
+                "link": news.get("link", ""),
+                "source": news.get("source", ""),
+            })
+
+        # `latest_news` kept as strings for older callers; `news_items` is the
+        # rich, linkable form the frontend now uses.
         return json.dumps({
-            "latest_news": news_snippets
+            "latest_news": [i["title"] for i in items] or ["No recent news for this region."],
+            "news_items": items,
         })
     except Exception as e:
-        return json.dumps({"latest_news": ["Could not fetch latest news."], "error": str(e)})
+        return json.dumps({"latest_news": ["Could not fetch latest news."],
+                           "news_items": [], "error": str(e)})
 # --- 2. FIXED: Safety & Permits Tool ---
 @tool
 def get_safety_and_permits(place: str, time_of_year: str = "") -> str:
@@ -262,10 +269,12 @@ def get_safety_and_permits(place: str, time_of_year: str = "") -> str:
         risk = "High Risk / Advisories Present" if any(word in combined_content.lower() for word in risk_keywords) else "Generally Safe (Standard Precautions)"
         
         return json.dumps({
-            # Visas depend heavily on the user's passport, so we provide the context for the LLM to parse cleanly
-            "permits_required": "General tourist visa may be required. Verify with your local embassy.",
+            # Deliberately no visa verdict here: whether a visa is needed depends
+            # on the traveller's citizenship, which this tool doesn't know. The
+            # graph's permits step (which has the profile country) decides that
+            # and overwrites `permits_required`.
             "risk_level": risk,
-            "latest_intel": combined_content[:300] + "..." 
+            "latest_intel": combined_content[:300] + "...",
         })
     except Exception as e:
         return json.dumps({"permits_required": "Unknown", "risk_level": "Data unavailable", "error": str(e)})

@@ -15,6 +15,7 @@ value is in hand.
 import asyncio
 import json
 import os
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
@@ -85,6 +86,11 @@ class IataSchema(BaseModel):
 
 class OptionsSchema(BaseModel):
     options: List[str] = Field(description="4 to 6 concrete suggestions")
+
+
+class PermitSchema(BaseModel):
+    visa_required: str = Field(description="'yes', 'no', or 'depends'")
+    note: str = Field(description="One concise sentence on entry/permit requirements")
 
 
 def _structured(prompt: ChatPromptTemplate, schema, variables: Dict[str, Any], fallback):
@@ -476,22 +482,29 @@ async def research_node(state: GraphState) -> Dict[str, Any]:
     place = state.get("place", "")
     days = state.get("days", 3)
     season = state.get("time_of_year", "")
+    country = (state.get("profile") or {}).get("country", "")
 
     def _call(tool, payload):
         return asyncio.to_thread(tool.invoke, payload)
 
-    weather, safety, media, vlogs, news = await asyncio.gather(
+    weather, safety, media, vlogs, news, permits = await asyncio.gather(
         _call(get_weather_forecast, {"place": place, "days": days, "time_of_year": season}),
         _call(get_safety_and_permits, {"place": place, "time_of_year": season}),
         _call(get_location_images, {"place": place}),
         _call(get_youtube_vlogs, {"place": place, "time_of_year": season}),
         _call(get_current_news, {"place": place}),
+        _assess_permits(place, country),
     )
+
+    safety_out = _safe_json(safety, {})
+    # The safety tool no longer guesses visas (it can't see citizenship). Fold in
+    # the citizenship-aware verdict so a domestic trip never shows a visa notice.
+    safety_out["permits_required"] = permits
 
     return {
         "sections": [
             {"tool_name": "weather", "output": _safe_json(weather, {})},
-            {"tool_name": "safety", "output": _safe_json(safety, {})},
+            {"tool_name": "safety", "output": safety_out},
             {"tool_name": "media", "output": _safe_json(media, {})},
             {"tool_name": "vlogs", "output": _safe_json(vlogs, {"vlog_links": []})},
             {"tool_name": "news", "output": _safe_json(news, {"latest_news": []})},
@@ -499,6 +512,35 @@ async def research_node(state: GraphState) -> Dict[str, Any]:
         "current_step": "research_complete",
         "messages": [_msg("agent", f"Gathered live conditions for {place}.", "tools")],
     }
+
+
+async def _assess_permits(place: str, country: str) -> str:
+    """
+    Citizenship-aware entry requirement, resolved in one short LLM call.
+
+    A citizen travelling within their own country needs no visa — the old tool
+    hardcoded "tourist visa may be required" for everyone, so an Indian planning
+    a trip inside India was wrongly warned. With no country on file we stay
+    generic rather than asserting a visa is or isn't needed.
+    """
+    if not country:
+        return "Entry requirements depend on your nationality — verify with the local embassy."
+
+    prompt = ChatPromptTemplate.from_template(
+        "A citizen of {country} is planning tourist travel to '{place}'.\n"
+        "If {place} is inside {country}, this is domestic travel: NO visa or "
+        "foreign-entry permit is needed (mention any local/regional permits only "
+        "if genuinely required).\n"
+        "Otherwise state whether a tourist visa is typically required for a "
+        "{country} passport holder.\n"
+        "Answer with visa_required (yes/no/depends) and one concise sentence."
+    )
+    res = await _astructured(
+        prompt, PermitSchema, {"country": country, "place": place},
+        PermitSchema(visa_required="depends",
+                     note="Verify entry requirements with the local embassy."),
+    )
+    return res.note or "Verify entry requirements with the local embassy."
 
 
 def _tier_instruction(budget: str) -> str:
@@ -534,7 +576,7 @@ def _context_for(state: GraphState) -> str:
 
 def make_selection_nodes(
     *, key: str, step: str, title: str, question: str, prompt_body: str,
-    extra_instruction=None,
+    extra_instruction=None, allow_multi=False,
 ):
     """
     Build the (generator, chooser) pair for one section.
@@ -628,10 +670,14 @@ def make_selection_nodes(
             "kind": "option_cards",
             "allow_agent_pick": True,
             "allow_free_text": False,
+            "allow_multi": allow_multi,   # activities: pick several
         })
 
-        chosen = _resolve_choice(answer, options)
         auto = str(answer).strip() == AGENT_PICK
+        chosen = (
+            _resolve_multi(answer, options) if allow_multi
+            else _resolve_choice(answer, options)
+        )
 
         return {
             "selections": {key: chosen},
@@ -685,6 +731,59 @@ def _resolve_choice(answer: Any, options: List[Dict[str, Any]]) -> Dict[str, Any
     return options[0]
 
 
+def _resolve_multi(answer: Any, options: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Combine several chosen options into one selection (for activities).
+
+    The UI submits a JSON array of labels; agent-pick (or an empty/garbage
+    answer) falls back to the single best option. Costs are summed and rendered
+    with the currency the model used, so the budget card stays consistent.
+    """
+    labels: List[str] = []
+    if isinstance(answer, list):
+        labels = [str(a) for a in answer]
+    else:
+        text = str(answer).strip()
+        if text and text != AGENT_PICK:
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list):
+                    labels = [str(a) for a in parsed]
+                else:
+                    labels = [text]
+            except (json.JSONDecodeError, ValueError):
+                labels = [s.strip() for s in text.split("||") if s.strip()] or [text]
+
+    picked = [o for o in options if o["label"] in labels] if labels else []
+    if not picked:
+        picked = [options[0]]  # agent-pick / no match -> best single
+
+    if len(picked) == 1:
+        return picked[0]
+
+    # Currency symbol from the first priced option; sum the numeric parts.
+    import re as _re
+    total = 0.0
+    symbol = ""
+    for o in picked:
+        c = str(o.get("cost", ""))
+        if not symbol:
+            sym = _re.search(r"[^\d\s,.\-]+", c)
+            symbol = sym.group(0).strip() if sym else ""
+        num = _re.search(r"[\d,]+(?:\.\d+)?", c)
+        if num:
+            total += float(num.group(0).replace(",", ""))
+
+    return {
+        "label": " + ".join(o["label"] for o in picked),
+        "detail": " · ".join(o.get("detail", "") for o in picked if o.get("detail")),
+        "cost": (f"{symbol}{int(total):,}" if total else "See itinerary"),
+        "tier": picked[0].get("tier", ""),
+        "mode": "",
+        "items": picked,
+    }
+
+
 transport_options_node, transport_choose_node = make_selection_nodes(
     key="transport",
     step="hitl_transport_prompt",
@@ -734,8 +833,10 @@ activities_options_node, activities_choose_node = make_selection_nodes(
         "(for example: heritage and museums, outdoor and adventure, food and "
         "markets, relaxed and scenic).\n"
         "Name specific real attractions in `detail`, and quote the bundle's "
-        "total estimated cost per person in `cost`."
+        "total estimated cost per person in `cost`. The traveller may pick "
+        "several, so keep each bundle distinct."
     ),
+    allow_multi=True,
 )
 
 
@@ -757,13 +858,31 @@ _ITINERARY_TEMPLATE = (
     "2. Break each day into **Morning**, **Midday**, **Afternoon**, **Evening**.\n"
     "3. Reference the chosen transport, stay, dining style and activities by name.\n"
     "4. Weave the live weather and safety data into the activities naturally.\n"
-    "5. If the journey has multiple legs, describe getting from the origin to "
-    "the departure hub as part of Day 1 -- it is real travel time, not a "
-    "footnote.\n"
-    "6. Output ONLY the day-by-day plan. Do NOT append a budget summary or cost "
+    "5. Account for travel time HONESTLY. {travel_note} A long journey is its "
+    "own day (or its own morning) -- do NOT cram a multi-hour or overnight "
+    "journey plus a full day of sightseeing into Day 1. Label travel clearly "
+    "(e.g. \"### Day 1: Travel from {origin}\") and only schedule activities "
+    "once the traveller has actually arrived and settled.\n"
+    "6. The plan must still span exactly {days} day(s) total, travel days "
+    "included.\n"
+    "7. Output ONLY the day-by-day plan. Do NOT append a budget summary or cost "
     "table -- the interface renders costs separately, and a table here would "
     "duplicate it."
 )
+
+
+def _travel_hours(legs: List[Dict[str, Any]]) -> float:
+    """Rough total journey time from leg durations like '9h', '90m', '1h30m'."""
+    total = 0.0
+    for leg in legs or []:
+        d = str(leg.get("duration", "")).lower()
+        h = re.search(r"(\d+(?:\.\d+)?)\s*h", d)
+        m = re.search(r"(\d+)\s*m", d)
+        if h:
+            total += float(h.group(1))
+        if m:
+            total += int(m.group(1)) / 60.0
+    return total
 
 
 async def itinerary_generator_node(state: GraphState) -> Dict[str, Any]:
@@ -789,12 +908,27 @@ async def itinerary_generator_node(state: GraphState) -> Dict[str, Any]:
     ) or "- No explicit selections were made."
     pretty += journey
 
+    hours = _travel_hours(transport.get("legs"))
+    if hours >= 10:
+        travel_note = (
+            f"The outbound journey takes roughly {round(hours)} hours, so it "
+            f"consumes at least a full day — give it its own dedicated travel day."
+        )
+    elif hours >= 5:
+        travel_note = (
+            f"The outbound journey takes roughly {round(hours)} hours, so most of "
+            f"the first day is travel — keep Day 1 light."
+        )
+    else:
+        travel_note = "The outbound journey is short."
+
     rendered = _ITINERARY_TEMPLATE.format(
         days=state.get("days", 3),
         place=state.get("place", ""),
         num_people=state.get("num_people", 1),
         season=state.get("time_of_year") or "not specified",
         origin=state.get("origin") or "an unspecified origin",
+        travel_note=travel_note,
         profile_block=profile_prompt_block(state.get("profile")),
         selections=pretty,
         context=json.dumps(sections_dict, default=str)[:5000],

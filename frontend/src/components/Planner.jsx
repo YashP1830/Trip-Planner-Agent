@@ -83,6 +83,12 @@ export default function Planner({ onBack }) {
   // Drop the model's redundant budget table before rendering the plan.
   const plan = isComplete ? stripBudgetSection(sections.itinerary?.plan) : '';
   const days = plan ? parseDays(plan) : [];
+  // Prefer the structured, linkable news items; fall back to plain strings for
+  // trips saved before the tool started returning links.
+  const newsItems =
+    sections.news?.news_items?.length > 0
+      ? sections.news.news_items
+      : (sections.news?.latest_news || []).map((t) => ({ title: t, snippet: '', link: '' }));
 
   return (
     <div className="tp-shell fade-in">
@@ -290,7 +296,7 @@ export default function Planner({ onBack }) {
                       Budget summary
                     </span>
                     <span className="tp-budget-total">
-                      {fmtMoney(budget.total)}
+                      {fmtMoney(budget.total, budget.symbol)}
                       <span className="tp-budget-total-note"> total est.</span>
                     </span>
                   </div>
@@ -310,7 +316,7 @@ export default function Planner({ onBack }) {
                       <div key={p.key} className="tp-budget-item">
                         <span className="tp-budget-swatch" style={{ background: p.color }} />
                         <div>
-                          <div className="tp-budget-value">{fmtMoney(p.value)}</div>
+                          <div className="tp-budget-value">{fmtMoney(p.value, budget.symbol)}</div>
                           <div className="tp-budget-label">{p.label}</div>
                         </div>
                       </div>
@@ -356,16 +362,26 @@ export default function Planner({ onBack }) {
                   </div>
                 </div>
 
-                {sections.news?.latest_news?.length > 0 && (
-                  <div className="tp-metric">
+                {newsItems.length > 0 && (
+                  <div className="tp-metric tp-metric-wide">
                     <div className="tp-metric-head">
                       <span className="tp-metric-icon is-news">📰</span>
                       <span className="tp-metric-label">Local context</span>
                     </div>
                     <div className="tp-metric-body">
-                      <ul>
-                        {sections.news.latest_news.slice(0, 3).map((n, i) => (
-                          <li key={i}>{n.length > 100 ? `${n.slice(0, 100)}…` : n}</li>
+                      <ul className="tp-news-list">
+                        {newsItems.map((n, i) => (
+                          <li key={i}>
+                            {n.link ? (
+                              <a href={n.link} target="_blank" rel="noopener noreferrer">
+                                {n.title}
+                              </a>
+                            ) : (
+                              <span className="tp-news-title">{n.title}</span>
+                            )}
+                            {n.snippet && <div className="tp-news-snippet">{n.snippet}</div>}
+                            {n.source && <div className="tp-news-source">{n.source}</div>}
+                          </li>
                         ))}
                       </ul>
                     </div>
