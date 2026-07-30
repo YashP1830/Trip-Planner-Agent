@@ -1,23 +1,296 @@
-# Trip Planner Agent
+# tripcraft — Agentic Trip Planner
 
-Three services: a React + Zustand frontend, an Express gateway that owns
-authentication, and a LangGraph + FastAPI agent service with Postgres-backed
-thread memory.
+An AI travel planner built as a **stateful, human-in-the-loop agent**. You tell it
+where you want to go; it researches live conditions, then pauses at each real
+decision — budget, transport, stay, food, activities — and lets you choose,
+before writing a day-by-day itinerary tailored to those choices and to how you
+like to travel.
+
+The interesting part isn't the itinerary at the end — it's that the agent
+**stops and asks**. The planning graph genuinely suspends mid-run, waits for
+your input (for as long as it takes, even across a server restart), and resumes
+exactly where it left off. It also **remembers you** between trips and adapts
+its suggestions.
+
+---
+
+## Table of contents
+
+- [What it does](#what-it-does)
+- [Feature tour](#feature-tour)
+- [Architecture](#architecture)
+- [Tech stack](#tech-stack)
+- [The planning graph](#the-planning-graph)
+- [Memory model](#memory-model)
+- [Authentication and security](#authentication-and-security)
+- [Data model](#data-model)
+- [API reference](#api-reference)
+- [Running it locally](#running-it-locally)
+- [Environment variables](#environment-variables)
+- [Testing](#testing)
+- [Project layout](#project-layout)
+- [Deployment notes](#deployment-notes)
+
+---
+
+## What it does
+
+You start a trip with an origin, a destination (a specific place, a broad
+region, or even just a terrain like "snowy mountains"), party size, duration and
+time of year. From there the agent:
+
+1. **Figures out what you gave it.** A router classifies your destination as a
+   place, region, or terrain. Vague inputs trigger a clarifying question — a
+   terrain resolves into a region, a region into a specific place.
+2. **Checks the trip is feasible** given season, safety and accessibility, and
+   bails early with a reason if it isn't.
+3. **Works out how you actually get there.** If there's no direct route from
+   your origin, it finds the nearest transit hub and prices the journey leg by
+   leg (e.g. Jaipur → Delhi by train, then Delhi → Paris by flight).
+4. **Researches live conditions** — weather, safety advisories, local news,
+   photos, travel vlogs — in parallel.
+5. **Pauses for your decisions.** Budget tier, then transport, stay, food and
+   activities. Each is a set of real, costed options you pick from (or delegate
+   to the agent). Activities are multi-select.
+6. **Writes the itinerary** around your exact choices, greets you by name,
+   accounts for travel time honestly, and can reference your past trips.
+
+Everything you plan is saved to your account and can be reopened, resumed, or
+deleted later.
+
+---
+
+## Feature tour
+
+**Human-in-the-loop planning.** Up to seven checkpoints per trip. The graph
+suspends on LangGraph's native `interrupt()` and resumes with `Command(resume)`,
+so a half-finished trip survives page refreshes and server restarts.
+
+**"Let the agent choose."** Every decision offers a one-click delegate button
+that takes the agent's top recommendation, so you're never forced through all
+seven prompts.
+
+**Origin-aware, multi-leg journeys.** The agent establishes real connectivity
+before proposing transport, so it won't invent a "direct flight" that doesn't
+exist. Multi-hop journeys are shown hop by hop with per-leg costs and a total.
+
+**Long-term memory.** After each completed trip the agent updates a per-user
+travel profile: budget tier, favourite transport modes, average trip length,
+usual origin (your home city), destinations, and an LLM-written summary of your
+style. Future trips are personalised — it greets you by name, biases option
+generation toward your habits, and marks options that "match your usual
+budget-conscious style." Those fit-notes are **computed from your real history**,
+never generated, so they can't lie to you.
+
+**Season awareness.** Time of year flows into hotel check-in dates, vlog
+searches, seasonal safety advisories, and the itinerary.
+
+**Citizenship-aware entry rules.** Visa/permit guidance uses your profile
+country — a domestic trip never shows a bogus visa warning.
+
+**Personalised dashboard.** Past trips with status (complete / needs input /
+not feasible), trip stats, and a profile page you can edit or reset.
+
+**Live results.** A budget summary with a proportional cost bar (in the right
+currency), metric cards for weather / safety / transport, linkable local-news
+context, embedded travel vlogs, and a day-by-day timeline.
+
+**Light and dark mode.** A full design-token system; the theme follows your OS
+by default and is toggleable.
+
+---
+
+## Architecture
+
+Three services plus a database. The browser never talks to the AI backend
+directly — the Express gateway authenticates every request and forwards it with
+the caller's identity attached.
 
 ```
-Browser  ──httpOnly cookie──▶  Express :4000  ──X-Internal-Key──▶  Python :8000
-                               (auth, proxy)                       (agent, localhost only)
-                                      │                                   │
-                                      └──────────  Postgres :5433  ───────┘
-                                        users, refresh_tokens │ threads, checkpoints
+┌────────────┐   httpOnly cookie    ┌──────────────┐   X-Internal-Key    ┌──────────────┐
+│  Frontend  │ ───────────────────▶ │   Express    │ ──────────────────▶ │   Python     │
+│  React/Vite│                      │   gateway    │   + X-User-Id       │  FastAPI +   │
+│   :5173    │ ◀─────────────────── │    :4000     │ ◀────────────────── │  LangGraph   │
+└────────────┘     SSE stream       │ auth · proxy │      SSE stream     │    :8000     │
+                                    └──────┬───────┘                     └──────┬───────┘
+                                           │                                    │
+                                           └──────────── PostgreSQL ────────────┘
+                                        users, refresh_tokens         threads, checkpoints,
+                                        traveler_profiles,            LangGraph state
+                                        trip_history
 ```
 
-The browser never reaches Python directly. Express verifies the JWT, then
-forwards the request with the caller's `user_id` attached.
+**Why three tiers?**
 
-## Running it
+- The **Python service** owns the agent. It's bound to `127.0.0.1` and never
+  exposed to the internet — it trusts an `X-User-Id` header for identity, which
+  is only safe because it also requires a shared secret no browser holds.
+- The **Express gateway** owns authentication (email/password, JWTs in httpOnly
+  cookies) and is the only thing allowed to call Python. It injects the verified
+  user id and the shared secret on every proxied request, and streams the SSE
+  response through unbuffered so live progress isn't batched.
+- The **frontend** is a pure client — it only knows about Express.
 
-Four terminals (or run the first three detached).
+---
+
+## Tech stack
+
+| Layer | Technology |
+| --- | --- |
+| **Frontend** | React 19, Vite, Zustand (state), react-markdown; plain CSS design-token system |
+| **Gateway** | Node + Express, `jsonwebtoken`, `bcryptjs`, `cookie-parser`, `cors`, `express-rate-limit`, `zod`, `pg` |
+| **Agent** | Python 3.11+, FastAPI, LangGraph, LangChain, an OpenAI-compatible LLM |
+| **Persistence** | PostgreSQL 16 via `AsyncPostgresSaver` (LangGraph checkpointer) + `psycopg` |
+| **External tools** | Tavily (safety/transport search), SerpApi (hotels, YouTube, news), OpenWeatherMap, Unsplash |
+| **Streaming** | Server-Sent Events (SSE) end to end |
+
+**Python 3.11+ is required.** LangGraph propagates its run context into async
+nodes using `asyncio.create_task(context=...)`, which doesn't exist on 3.10 —
+`interrupt()` silently breaks there. `main.py` fails fast with a clear message
+on older versions.
+
+---
+
+## The planning graph
+
+The agent is a LangGraph `StateGraph` with 18 nodes. `START → router → … →
+itinerary_generator → END`.
+
+```
+START
+  → router  ─┬─ place  → process_place ─┐
+             ├─ region → hitl_region ────┤→ feasibility_checker ─┬─ no → END
+             └─ terrain→ hitl_terrain → hitl_region              └─ yes ↓
+                                                          budget_handler  (PAUSE)
+                                                                 ↓
+                                                          iata_converter
+                                                                 ↓
+                                                          route_analysis   (direct vs hub?)
+                                                                 ↓
+                                                          research          (weather/safety/news/media)
+                                                                 ↓
+                              transport → accommodation → food → activities   (each: PAUSE)
+                                                                 ↓
+                                                          itinerary_generator
+                                                                 ↓
+                                                                END
+```
+
+**Two nodes per selection.** Each of transport / accommodation / food /
+activities is actually a `*_options` node (generates the choices) followed by a
+`*_choose` node (pauses on `interrupt()`). This split is deliberate: a node that
+interrupts re-executes from the top when resumed, so generating options in the
+same node as the pause would run the LLM twice per section and could show you
+different options than the ones you clicked. Splitting them checkpoints the
+generated options, so only the pause replays.
+
+**Custom budget mixes tiers.** Instead of producing three whole itineraries,
+"Custom" offers one Low / one Mid / one High option *per section* — you compose
+your own mix (splurge on the hotel, economise on food).
+
+The full flow diagram lives in the graph itself:
+`workflow.get_graph().draw_mermaid()`.
+
+---
+
+## Memory model
+
+Two independent kinds of memory, backed by the same Postgres.
+
+**Short-term (thread-scoped).** The full graph state — including a `messages`
+channel of every turn — is checkpointed per `thread_id` after every superstep.
+Reopen a trip and you get the whole conversation and exact position back. This
+is also what makes durable HITL and cross-restart resume possible.
+
+**Long-term (per-user).** Distinct from the above; it accumulates across every
+completed trip. Two halves, kept deliberately separate:
+
+- **Deterministic stats** — counted from `trip_history` rows (tier tallies,
+  modes, averages, destinations, home origin). Can't drift, can't hallucinate,
+  and are shown to you as numbers you can verify.
+- **An LLM narrative** — 2–3 sentences on your travel style, capturing what
+  counters can't.
+
+Guardrails: an archetype label (budget / comfort / luxury) only sticks at a 60%
+majority — anything more mixed stays "flexible" rather than guess. Fit-notes are
+suppressed for flexible travellers rather than assert a false pattern. Stats are
+**recomputed**, never incremented, so they can't fall out of sync — which is
+also what makes "reset my learned preferences" work. Memory failures are
+swallowed: failing to *learn* from a trip never breaks *delivering* it.
+
+---
+
+## Authentication and security
+
+- **Passwords** are bcrypt-hashed (12 rounds). Login runs a comparison even for
+  unknown emails, so timing doesn't reveal who's registered.
+- **Access tokens** are short-lived (15 min) JWTs in an httpOnly cookie —
+  unreadable from JavaScript, so XSS can't steal them. **Refresh tokens** are
+  stored hashed, are single-use, and rotate on every refresh; replaying a
+  revoked token is treated as theft and drops all of that user's sessions.
+- **Ownership is enforced in SQL** (`WHERE user_id = …`), not as a separate
+  check, so no route can forget it. Asking for someone else's trip returns 404,
+  which doesn't even confirm it exists.
+- **The Python service is localhost-only** and requires the shared
+  `INTERNAL_API_KEY`. A client-supplied `X-User-Id` is ignored — Express sets it
+  from the verified JWT.
+
+---
+
+## Data model
+
+**Owned by Express (`api/src/db.js`):**
+
+- `users` — id, email, name, bcrypt password hash.
+- `refresh_tokens` — hashed tokens, expiry, rotation/revocation tracking.
+
+**Owned by Python (`backend/persistence.py`):**
+
+- `trip_threads` — the thread index (title, place, status) so the dashboard can
+  list trips; scoped by `user_id`.
+- `traveler_profiles` — name, country, age (user-owned) plus derived stats and
+  narrative (inferred).
+- `trip_history` — append-only completed trips (unique on `thread_id`), the
+  source of truth for recomputing stats.
+- LangGraph's own `checkpoints` / `checkpoint_blobs` / `checkpoint_writes`.
+
+All tables self-create on startup; there's no separate migration step.
+
+---
+
+## API reference
+
+Everything is served by Express on `:4000`. Trip routes require a session and
+are proxied to Python.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/auth/register` | Create account, set session cookies |
+| POST | `/api/auth/login` | Sign in |
+| POST | `/api/auth/refresh` | Rotate tokens |
+| POST | `/api/auth/logout` | Revoke refresh token, clear cookies |
+| GET | `/api/auth/me` | Current user (used to restore a session) |
+| GET | `/api/profile` | Your travel profile (stats + narrative) |
+| PATCH | `/api/profile` | Update name / country / age |
+| DELETE | `/api/profile/learned` | Forget inferred behaviour, keep personal details |
+| GET | `/api/profile/history` | Your completed trip history |
+| POST | `/api/trip/start` | Begin a trip → **SSE** stream |
+| POST | `/api/trip/continue` | Answer a HITL prompt → **SSE** stream |
+| GET | `/api/threads` | List your past trips |
+| GET | `/api/threads/:id` | Rehydrate one of your threads |
+| DELETE | `/api/threads/:id` | Delete a thread + its checkpoints |
+| GET | `/api/health` | Liveness for both services |
+
+**SSE events:** `node` (a step finished — advances the progress rail),
+`interrupt` (the graph paused for input — renders the decision card), `state`
+(final checkpointed state), `error`, and `token`.
+
+---
+
+## Running it locally
+
+Four terminals (or run the first three detached). Requires **Docker**,
+**Python 3.11+**, and **Node 18+**.
 
 ```bash
 # 1. Postgres
@@ -25,9 +298,10 @@ docker compose up -d
 
 # 2. Python agent service
 cd backend
-venv\Scripts\activate            # Windows
+python -m venv venv
+venv\Scripts\activate            # Windows  (source venv/bin/activate elsewhere)
 pip install -r requirements.txt
-python run.py                    # NOT `uvicorn main:app` — see below
+python run.py                    # NOT `uvicorn main:app` — see note
 
 # 3. Express gateway
 cd api
@@ -37,309 +311,133 @@ npm run dev
 # 4. Frontend
 cd frontend
 npm install
-npm run dev
+npm run dev                      # http://localhost:5173
 ```
 
-Check everything is wired up: <http://localhost:4000/api/health> should return
-`{"ok":true,"service":"express-gateway","python":"up"}`. If `python` reads
-`down`, step 2 isn't running.
+Verify the wiring at <http://localhost:4000/api/health> — it should report
+`{"ok":true,"service":"express-gateway","python":"up"}`.
 
-`INTERNAL_API_KEY` must be **identical** in `backend/.env` and `api/.env`.
-A mismatch gives 401s on every trip request while auth itself works fine.
+**Two things that will bite you if skipped:**
 
-Requires **Python 3.11+** — LangGraph's `interrupt()` needs
-`asyncio.create_task(context=...)`, which does not exist on 3.10. `main.py`
-fails fast with a clear message if you run it on anything older.
+- **`INTERNAL_API_KEY` must be identical** in `backend/.env` and `api/.env`. A
+  mismatch gives 401s on every trip request while auth itself looks fine.
+- **Start the backend with `python run.py`, not `uvicorn`.** psycopg's async
+  connections use `loop.add_reader()`, which Windows' default ProactorEventLoop
+  doesn't implement for sockets. `run.py` switches to the selector policy before
+  the loop is created; launching uvicorn directly is too late. (On Linux/macOS
+  either works.)
 
-**Start the backend with `python run.py`, not `uvicorn main:app --reload`.**
-psycopg's async connections use `loop.add_reader()`, which Windows' default
-ProactorEventLoop doesn't implement for sockets. `run.py` switches to the
-selector policy before the loop is created; launching uvicorn directly means the
-loop already exists by the time your app is imported, so nothing can fix it from
-inside. On Linux/macOS either command works.
+The `docker-compose.yml` maps host port **5433** → container 5432 on purpose, to
+avoid colliding with a native Postgres install. If you recreate the DB, use
+`docker compose down -v` — Postgres only reads the user/password env vars when
+initialising an empty data directory.
 
-> Rotate the LLM API key. It was previously hardcoded in `graph.py` and is now
-> in `backend/.env`, which `.gitignore` excludes going forward — but it has
-> already been exposed.
+---
 
-## How persistence works
+## Environment variables
 
-`AsyncPostgresSaver` checkpoints the full `GraphState` after every superstep,
-keyed by `thread_id`. That gives three things:
-
-- **Short-term / thread-scoped memory.** The `messages` channel accumulates every
-  user answer and agent reply for that thread. Reload the thread, get the
-  conversation back. Threads never see each other's memory.
-- **Durable HITL.** A graph parked on an `interrupt()` stays parked across a
-  server restart. Resume works days later.
-- **History.** A `trip_threads` table indexes threads so the sidebar can list
-  them; `GET /api/threads/:id` rehydrates one straight from its checkpoint.
-
-### API
-
-All routes are served by Express on `:4000`. Everything under "Trips" requires
-a session and is proxied to Python.
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| POST | `/api/auth/register` | Create account, sets session cookies |
-| POST | `/api/auth/login` | Sign in |
-| POST | `/api/auth/refresh` | Rotate tokens |
-| POST | `/api/auth/logout` | Revoke refresh token, clear cookies |
-| GET | `/api/auth/me` | Current user (used to restore a session) |
-| GET | `/api/profile` | Your travel profile (stats + narrative) |
-| PATCH | `/api/profile` | Update name / country / age |
-| DELETE | `/api/profile/learned` | Forget inferred behaviour, keep personal details |
-| GET | `/api/profile/history` | Your completed trip history |
-| POST | `/api/trip/start` | Begin a trip → SSE stream |
-| POST | `/api/trip/continue` | Answer a HITL prompt → SSE stream |
-| GET | `/api/threads` | List **your** past trips |
-| GET | `/api/threads/:id` | Rehydrate one of your threads |
-| DELETE | `/api/threads/:id` | Delete thread + its checkpoints |
-| GET | `/api/health` | Liveness for both services |
-
-SSE events: `node`, `token`, `interrupt`, `error`, `state`.
-
-## Planning flow
+**`backend/.env`** (see `.env.example`):
 
 ```
-router → [terrain?] → [region?] → feasibility → budget
-       → route analysis (how does the origin actually connect?)
-       → research (unattended: weather, safety, news, media)
-       → transport   ─┐
-       → accommodation │  each: generate options → PAUSE for your choice
-       → food          │
-       → activities   ─┘
-       → itinerary (built from your four choices)
+OPENAI_API_KEY=...
+OPENAI_BASE_URL=https://api.aicredits.in/v1
+LLM_MODEL=gpt-4o-mini
+POSTGRES_URI=postgresql://tripplanner:tripplanner@localhost:5433/tripplanner
+INTERNAL_API_KEY=<long random string — must match api/.env>
+TAVILY_API_KEY=...
+SERPAPI_API_KEY=...
+OPENWEATHERMAP_API_KEY=...
+UNSPLASH_ACCESS_KEY=...
+DEFAULT_ORIGIN_IATA=JAI
 ```
 
-Up to seven human checkpoints per trip. Every option card shows a label,
-description, cost and tier, and every prompt offers **"Let the agent choose for
-me"** so you can delegate any individual decision without abandoning control of
-the rest.
-
-**Time of year** is collected as a month + year and threaded everywhere it
-matters: hotel check-in dates, vlog search queries, seasonal safety advisories,
-every option-generation prompt, and the final itinerary.
-
-**Custom budget works differently now.** It used to generate three complete
-itineraries and ask you to pick one. Instead, each section offers one Low, one
-Mid and one High option, and you mix them — splurge on the hotel, economise on
-food. One itinerary, composed from your actual choices. The old three-column
-comparison matrix is gone, along with the `custom_tiers` state key.
-
-### Two nodes per section, not one
-
-Each section is a `*_options` node followed by a `*_choose` node. This is
-deliberate: a node that calls `interrupt()` re-executes from the top when
-resumed, because `interrupt()` raises and nothing the node did gets committed.
-Generating options in the same node as the pause therefore ran the LLM **twice
-per section** — once to build the options, again on resume, throwing the second
-set away. Four sections meant four wasted calls per trip, and the regenerated
-options could differ from the ones you were looking at. Splitting them means the
-generator's output is checkpointed, and only the pause replays.
-
-## Origin & multi-leg journeys (phase 5)
-
-Every trip starts somewhere. The origin is asked fresh each time — it genuinely
-changes — but suggested from history, ranked by how often you've actually used
-each one, so your home city is normally the first chip.
-
-**`route_analysis` runs before transport options are generated**, and that order
-matters. Asked to invent transport options cold, a model will happily offer a
-"direct flight Jaipur → Paris" for a route with no such service. Establishing
-connectivity as its own structured step means the option generator is told the
-real shape of the journey and prices the legs that actually exist.
-
-When there's no direct service, each option becomes a complete door-to-door
-journey with every hop itemised:
+**`api/.env`** (see `.env.example`):
 
 ```
-Train to Delhi + flight                        Total $430
-  Jaipur → Delhi    Train     $30    5h
-  Delhi  → Paris    Flight   $400    9h
+PORT=4000
+DATABASE_URL=postgresql://tripplanner:tripplanner@localhost:5433/tripplanner
+PYTHON_BASE_URL=http://127.0.0.1:8000
+INTERNAL_API_KEY=<must match backend/.env>
+JWT_ACCESS_SECRET=<random>
+JWT_REFRESH_SECRET=<random, different>
+CORS_ORIGIN=http://localhost:5173
 ```
 
-The origin→hub leg is a real cost and a real chunk of travel time, so it gets
-its own row in the option card, its own line in the itinerary's budget summary,
-and Day 1 of the plan accounts for it rather than treating it as a footnote.
+Tools degrade gracefully without their keys (they fall back to sensible demo
+data), so you can run the whole flow with only an LLM key configured.
 
-**Failure mode chosen deliberately:** if the connectivity call fails, it falls
-back to assuming a direct service. That degrades to the old single-leg behaviour
-instead of inventing a hub that may not exist.
+> Note: any keys committed during development should be rotated — treat the
+> values in `.env` as compromised once they've been in source control.
 
-Origins feed long-term memory: `home_origin` is the most-used one, and it's
-injected into prompts as "usually departs from Jaipur (likely their home city)".
+---
 
-## Long-term memory (phase 4)
+## Testing
 
-Distinct from the thread-scoped memory above, which dies with its thread. This
-is per-**user** and accumulates across every trip they finish.
+Six suites, ~200 checks. They stub the LLM, the tools and the upstream service,
+so they need **no API keys, no network and no database**.
 
-Two halves, deliberately:
-
-- **Deterministic stats** — tier tallies, favourite transport modes, average
-  trip length and party size, destinations, months. Computed by counting rows
-  in `trip_history`. Cannot drift, cannot hallucinate, and can be shown to the
-  user as numbers they can verify.
-- **An LLM narrative** — 2–3 sentences on travel style, capturing what counters
-  can't ("prefers slow, culture-heavy trips over sightseeing marathons").
-
-Counters alone are too blunt to personalise well; a pure LLM summary rewritten
-each trip drifts and invents preferences. Both together keeps the facts honest
-and the colour useful.
-
-### How it's used
-
-- The agent greets you by name — `Welcome back, Yash` for a returning traveller,
-  `Hi Ana` for a first-timer with a name but no history, nothing at all if it
-  doesn't know you.
-- Option generation is biased toward your habits and ordered best-match-first,
-  so "let the agent choose" picks the option closest to your established style.
-- Each option card carries a **fit note** — "Matches your usual budget-conscious
-  travel style", "A step up from your usual choices". These are computed from
-  your own tier history, **never generated**: a note is a factual claim about
-  the user, so it must not be something a model made up.
-- The itinerary can reference past trips ("a slower pace than your Kyoto trip"),
-  and is explicitly instructed never to invent travel you haven't done.
-
-### Guardrails
-
-- **60% threshold for an archetype.** Anything more evenly spread is labelled
-  *flexible* rather than forcing a category onto someone who genuinely mixes.
-  Guessing a strong preference from weak evidence produces confidently wrong
-  suggestions, which is worse than staying neutral.
-- **Flexible travellers get no fit notes at all** — silence beats a false claim.
-- **Updates only on completed trips.** An abandoned run is a weak signal; the
-  user never committed to those choices.
-- **Stats are recomputed, never incremented**, so they can't drift out of sync
-  with `trip_history` — and that's what makes reset-and-rebuild possible.
-- **Memory failures are swallowed.** Failing to learn from a trip must never
-  break delivery of the trip the user just waited for.
-- **Reset keeps the person, forgets the inference.** Name, country and age
-  survive; stats, narrative and history are wiped.
-
-### Tables
-
-| Table | Owner | Contents |
-| --- | --- | --- |
-| `traveler_profiles` | Python | name, country, age (user-owned) + stats, narrative (inferred) |
-| `trip_history` | Python | append-only completed trips, unique on `thread_id` |
-
-The `ON CONFLICT (thread_id) DO NOTHING` on `trip_history` matters: reopening a
-finished thread re-runs the completion path, and without it the same trip would
-be counted repeatedly and skew every statistic.
-
-## Authentication design
-
-- **Passwords** are bcrypt-hashed at 12 rounds. Login always runs a comparison,
-  even for unknown emails, so response timing doesn't reveal who is registered.
-- **Access tokens** are short-lived (15 min) JWTs in an httpOnly cookie —
-  unreadable from JavaScript, so XSS can't exfiltrate them.
-- **Refresh tokens** are stored **hashed** and are single-use. Each refresh
-  rotates them. Replaying an already-revoked token is treated as theft and
-  revokes every session for that user.
-- **Ownership** is enforced in the SQL `WHERE` clause, not as a separate check,
-  so no code path can forget it. Requesting someone else's thread returns 404
-  rather than 403 — it doesn't confirm the thread exists.
-- **Python trusts the `X-User-Id` header**, which is only safe because it binds
-  to `127.0.0.1` and requires a shared secret no browser holds. Express sets
-  that header from the verified JWT; a client-supplied one is ignored.
-
-### Phase 2 notes
-
-- `trip_threads` gained a `NOT NULL user_id`. Pre-auth rows had no owner and
-  were dropped by a one-time guarded migration in `persistence.py`.
-- The frontend uses `bcryptjs` rather than `bcrypt` — the native package needs
-  Visual Studio Build Tools on Windows.
-- Concurrent 401s coalesce into a **single** refresh. Without that, parallel
-  requests each rotate the token, the losers present a revoked one, and the
-  theft-detection logic signs the user out for simply loading a page.
-
-## Bugs fixed
-
-### Backend
-
-1. **`res.is_possible` did not exist** (`graph.py`) — the schema field is
-   `possible`. Every single run crashed with `AttributeError` at the feasibility
-   node. Nothing could ever complete.
-2. **HITL never actually paused.** `hitl_region_node` / `hitl_terrain_node` just
-   set `current_step` and fell straight through to the next node. There was no
-   `interrupt()` and no `interrupt_before`, so the user was never asked
-   anything. Rewritten around native `interrupt()`.
-3. **`/continue` restarted the graph from START.** It passed a whole state dict
-   as graph input, so the router re-ran and re-asked the same question — an
-   infinite loop for region/terrain inputs. Now uses `Command(resume=...)`.
-4. **`/continue` mutated state that was never saved.** It edited a local dict and
-   never called `update_state`, so the edits only survived by accident.
-5. **`END` was used as a pause.** Ending the run to wait for a human is not the
-   same as pausing it, and it conflated "done" with "waiting".
-6. **Tavily results were iterated wrong.** `TavilySearch` returns
-   `{"results": [...]}`, not a list. Iterating the dict yielded string keys, so
-   `res.get("content")` raised `AttributeError` — swallowed by a broad `except`,
-   which meant safety and transport data silently fell back to canned text
-   **100% of the time**. It looked like it worked.
-7. **Live API key hardcoded in `graph.py`.** Moved to `.env`; needs rotating.
-8. **`trip_possible` compared case-sensitively** to `"no"`. Models return
-   `"No"`, `"NO"`, `"no."` — the abort path frequently missed.
-9. **Uninitialised state keys.** `custom_tiers`, `destination_iata`,
-   `origin_iata` were read but never seeded, risking `KeyError`.
-10. **Seven blocking HTTP calls ran sequentially on the event loop**, stalling
-    every other request for the duration. Now `asyncio.to_thread` + `gather`.
-11. **`requirements.txt` was missing half the real dependencies**
-    (`langchain-tavily`, `google-search-results`, `pyowm`, `requests`) and listed
-    two that are never imported.
-12. **Structured-output calls had no fallback** — one unsupported gateway
-    response took the whole graph down.
-13. **Sync HITL nodes are incompatible with async streaming.** `interrupt()`
-    reads a contextvar that does not propagate into LangGraph's thread pool.
-    All nodes are now async. *(Found by the test suite, not by reading.)*
-
-### Frontend
-
-14. **The Agent Trace rail never lit up.** `NODE_ID_MAP` was an empty dict, so
-    every node name fell through unmapped, `activeIndex` stayed `-1`, and all
-    eight steps rendered permanently greyed out.
-15. **The setup form reappeared mid-run.** `loading` was set to `false` in a
-    separate update from `isStreaming: true`, leaving a render frame where both
-    were false and `graphState` was still null.
-16. **`streamingText` was accumulated but never rendered** anywhere. Now shown
-    live under the active step.
-17. **Multi-line SSE frames were truncated** — the parser read only the first
-    `data:` line per frame.
-18. **`flexDirection: column` in `App.css`** — JSX camelCase is invalid CSS, so
-    the browser dropped it and the setup form laid out in a row.
-19. **13 classes had no styles at all**, including `.tp-error` and the whole
-    `.tp-abort-card`: the error banner and the "trip rejected" card rendered as
-    bare unstyled markup.
-20. **YouTube regex missed `/shorts/` URLs** and required an exact 11-char match
-    in a fragile way.
-21. **No thread persistence.** A refresh discarded an in-progress trip entirely.
-
-## Tests
-
-| Suite | Checks | Covers |
-| --- | --- | --- |
-| `backend/test_graph.py` | 30 | Routing paths, terrain→region→place cascade, abort path, thread memory isolation, resume never re-runs the router |
-| `backend/test_sse.py` | 25 | Real graph → real SSE emitter → a port of the frontend's parser; every field the UI reads |
-| `backend/test_phase3.py` | 44 | Four-stage selection HITL, time-of-year propagation, Custom tier-mixing, agent-pick, malformed resume values, one-generation-per-section |
-| `backend/test_phase4.py` | 49 | Archetype thresholds, stat derivation, prompt injection, truthful fit notes, cold start, cross-user isolation |
-| `backend/test_phase5.py` | 37 | Hub routing, per-leg costs, direct-route path, missing origin, origin learning, thread isolation |
-| `api/test_proxy.mjs` | 20 | Auth gating, identity injection, spoofed-header rejection, **SSE arrives incrementally** |
+| Suite | Covers |
+| --- | --- |
+| `backend/test_graph.py` | Routing paths, terrain→region→place cascade, abort path, thread-memory isolation, resume never re-runs the router |
+| `backend/test_sse.py` | Real graph → real SSE emitter → a port of the frontend's parser; every field the UI reads |
+| `backend/test_phase3.py` | Four-stage selection HITL, time-of-year propagation, Custom tier-mixing, agent-pick, one-generation-per-section |
+| `backend/test_phase4.py` | Archetype thresholds, stat derivation, prompt injection, truthful fit-notes, cold start, cross-user isolation |
+| `backend/test_phase5.py` | Hub routing, per-leg costs, direct-route path, missing origin, origin learning |
+| `backend/test_phase6.py` | Citizenship-aware permits, multi-select activities, travel-day split |
+| `api/test_proxy.mjs` | Auth gating, identity injection, spoofed-header rejection, **SSE arrives incrementally** |
 
 ```bash
-cd backend && python test_graph.py && python test_sse.py && python test_phase3.py && python test_phase4.py && python test_phase5.py
+cd backend && python test_graph.py && python test_sse.py && python test_phase3.py \
+  && python test_phase4.py && python test_phase5.py && python test_phase6.py
 cd api && node test_proxy.mjs
 ```
 
-All suites stub the LLM, the tools and the upstream service, so they need no API
-keys, no network and no database. The proxy suite asserts on *timing*, not just
-content — a buffering proxy relays every byte correctly while destroying the
-live-feedback UX, so content-only assertions would pass on broken code.
+The proxy suite asserts on **timing**, not just content — a buffering proxy
+relays every byte correctly while destroying the live-feedback UX, so
+content-only assertions would pass on broken code.
 
-Both suites stub the LLM and tools, so they need no API keys and no network.
-On Python 3.10 they install a shim that emulates 3.11's context propagation;
-production code is untouched by it.
-#   T r i p - P l a n n e r - A g e n t 
- 
- 
+---
+
+## Project layout
+
+```
+TripPlnnerAgent/
+├── docker-compose.yml            # Postgres 16 (host :5433)
+├── backend/                      # Python agent service
+│   ├── main.py                   #   FastAPI app, SSE endpoints, internal-key guard
+│   ├── run.py                    #   dev entrypoint (selector loop policy)
+│   ├── graph.py                  #   the LangGraph agent — nodes, edges, prompts
+│   ├── state.py                  #   GraphState + channel reducers
+│   ├── tools.py                  #   weather / hotels / vlogs / news / safety / transport
+│   ├── memory.py                 #   long-term profile: stats, archetypes, fit-notes
+│   ├── persistence.py            #   Postgres pool, checkpointer, thread + profile tables
+│   └── test_*.py                 #   six test suites
+├── api/                          # Express gateway
+│   └── src/
+│       ├── server.js  app.js     #   bootstrap + middleware
+│       ├── config.js  db.js      #   env, pg pool, identity tables
+│       ├── auth/                 #   tokens, requireAuth middleware
+│       └── routes/               #   auth.js, trips.js (proxy)
+└── frontend/                     # React + Vite
+    └── src/
+        ├── App.jsx  App.css      #   shell/router + design-token stylesheet
+        ├── components/           #   TopNav, Dashboard, Planner, HitlCard,
+        │                         #   ProgressRail, ProfilePage, AuthPage, Logo
+        ├── store/                #   useAuthStore, useTripStore, useProfileStore, useThemeStore
+        └── lib/                  #   api.js (fetch client), results.js (budget/day parsing)
+```
+
+---
+
+## Deployment notes
+
+Vercel is a great host for the **frontend** (static after `vite build`) but a
+poor fit for the two backends — long SSE agent runs, a persistent Postgres pool,
+and the size of the Python dependency set all fight serverless. Recommended
+split: **frontend on Vercel**, **Express + Python on Render or Railway**,
+**Postgres on Neon**.
+
+Two changes are required once the frontend and API live on different domains:
+cookies must switch to `SameSite=None; Secure`, and `run.py` must bind
+`0.0.0.0` and read the platform's `PORT`. Everything else is env-var
+configuration.
