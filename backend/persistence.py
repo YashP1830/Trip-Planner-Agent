@@ -25,7 +25,13 @@ DEFAULT_URI = "postgresql://tripplanner:tripplanner@localhost:5433/tripplanner"
 
 
 def get_uri() -> str:
-    return os.environ.get("POSTGRES_URI") or DEFAULT_URI
+    uri = os.environ.get("POSTGRES_URI") or DEFAULT_URI
+    # Neon and other hosted Postgres require TLS. If we're in production and the
+    # caller forgot to add it, append sslmode=require so the connection isn't
+    # rejected — a very common deploy footgun. Local Docker needs no SSL.
+    if os.environ.get("ENV", "").lower() == "production" and "sslmode=" not in uri:
+        uri += ("&" if "?" in uri else "?") + "sslmode=require"
+    return uri
 
 
 # One statement per entry. psycopg's execute() uses the extended query protocol,

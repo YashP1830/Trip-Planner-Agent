@@ -429,15 +429,20 @@ TripPlnnerAgent/
 
 ---
 
-## Deployment notes
+## Deployment
 
-Vercel is a great host for the **frontend** (static after `vite build`) but a
-poor fit for the two backends — long SSE agent runs, a persistent Postgres pool,
-and the size of the Python dependency set all fight serverless. Recommended
-split: **frontend on Vercel**, **Express + Python on Render or Railway**,
-**Postgres on Neon**.
+**Frontend on Vercel, both backends on Render, Postgres on Neon.** The repo is
+deploy-ready — `render.yaml` (blueprint for both services), `frontend/vercel.json`,
+a pinned `backend/runtime.txt`, and production-aware cookies / DB SSL / host
+binding are all in place.
 
-Two changes are required once the frontend and API live on different domains:
-cookies must switch to `SameSite=None; Secure`, and `run.py` must bind
-`0.0.0.0` and read the platform's `PORT`. Everything else is env-var
-configuration.
+See **[DEPLOY.md](./DEPLOY.md)** for the full ~20-minute step-by-step guide.
+
+What flips automatically in production:
+- Cookies → `SameSite=None; Secure` when `NODE_ENV=production` (frontend and API
+  are on different domains).
+- Python binds `0.0.0.0:$PORT` with reload off when `ENV=production`.
+- Postgres SSL (`sslmode=require`) is forced on both services for Neon.
+
+The one thing to get right by hand: `INTERNAL_API_KEY` must be the **same** value
+on both Render services, and `CORS_ORIGIN` must exactly match your Vercel URL.

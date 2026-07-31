@@ -46,10 +46,16 @@ export const cookieNames = {
 };
 
 export function cookieOptions(maxAgeMs) {
+  // In production the frontend (Vercel) and this API (Render) live on different
+  // domains, so the session cookies travel cross-site. Browsers only send a
+  // cross-site cookie when it's SameSite=None AND Secure — Lax would be
+  // silently dropped, and login would appear to work but every follow-up 401s.
+  // In local dev everything is same-site on localhost, so Lax over plain http
+  // is correct.
   return {
     httpOnly: true,          // JavaScript cannot read it -- blunts XSS token theft
-    secure: config.isProd,   // HTTPS only in prod; dev is plain http on localhost
-    sameSite: 'lax',         // blocks the cross-site POST shape of CSRF
+    secure: config.isProd,   // required for SameSite=None; fine on Render's HTTPS
+    sameSite: config.isProd ? 'none' : 'lax',
     path: '/',
     maxAge: maxAgeMs,
   };

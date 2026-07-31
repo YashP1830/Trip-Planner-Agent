@@ -1,0 +1,72 @@
+# Render Blueprint — deploys both backends in one click.
+# Frontend goes on Vercel; Postgres on Neon (both external to this file).
+#
+# Usage: Render Dashboard → New → Blueprint → pick this repo. Render reads this
+# file, creates the two services, and prompts for the secret env vars marked
+# `sync: false`. Fill those in, then deploy.
+#
+# After the first deploy, copy each service's public URL and set the two
+# cross-references (PYTHON_BASE_URL on the API, CORS_ORIGIN once Vercel is up).
+
+services:
+  # ---------------- Python agent service ----------------
+  - type: web
+    name: tripcraft-agent
+    runtime: python
+    rootDir: backend
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python run.py
+    healthCheckPath: /api/health
+    envVars:
+      - key: ENV
+        value: production            # run.py: bind 0.0.0.0, no reload; SSL on DB
+      - key: PYTHON_VERSION
+        value: 3.11.9                # interrupt() needs 3.11+
+      - key: POSTGRES_URI
+        sync: false                  # Neon connection string (with ?sslmode=require)
+      - key: INTERNAL_API_KEY
+        sync: false                  # MUST equal the API service's value
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_BASE_URL
+        value: https://api.aicredits.in/v1
+      - key: LLM_MODEL
+        value: gpt-4o-mini
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: SERPAPI_API_KEY
+        sync: false
+      - key: OPENWEATHERMAP_API_KEY
+        sync: false
+      - key: UNSPLASH_ACCESS_KEY
+        sync: false
+      - key: DEFAULT_ORIGIN_IATA
+        value: JAI
+      - key: CORS_ORIGINS
+        value: ""                    # browser never hits this service directly
+
+  # ---------------- Express gateway ----------------
+  - type: web
+    name: tripcraft-api
+    runtime: node
+    rootDir: api
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production            # cookies -> SameSite=None; Secure
+      - key: DATABASE_URL
+        sync: false                  # same Neon connection string
+      - key: PYTHON_BASE_URL
+        sync: false                  # https URL of tripcraft-agent (after 1st deploy)
+      - key: INTERNAL_API_KEY
+        sync: false                  # MUST equal the agent service's value
+      - key: JWT_ACCESS_SECRET
+        generateValue: true          # Render generates a strong random secret
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      - key: CORS_ORIGIN
+        sync: false                  # your Vercel URL, e.g. https://tripcraft.vercel.app

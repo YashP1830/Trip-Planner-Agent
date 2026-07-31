@@ -730,10 +730,151 @@ select.tp-input:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 @keyframes tp-spin { to { transform: rotate(360deg); } }
 /* ---------- results (wireframe 1e) ---------- */
-/* The results read as a document, not a dashboard: cap the width so lines
-   stay readable and the hero isn't stretched into a thin panorama across the
-   full 1280px shell. */
-.tp-results { max-width: 780px; }
+/* Two-column results (spec 5a): wider shell, itinerary left, info rail right. */
+.tp-results { max-width: 1180px; }
+.tp-results-grid {
+  display: grid;
+  grid-template-columns: 1.65fr 1fr;
+  gap: 24px;
+  align-items: start;
+}
+.tp-results-main { min-width: 0; }
+.tp-rail-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  position: sticky;
+  top: 88px;   /* clears the sticky top nav */
+}
+@media (max-width: 900px) {
+  .tp-results-grid { grid-template-columns: 1fr; }
+  .tp-rail-cards { position: static; }
+}
+
+/* compact budget summary (inline legend) */
+.tp-budget-compact { padding: 18px 20px; margin-bottom: 20px; }
+.tp-budget-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.tp-budget-inline .tp-dot { font-weight: 700; }
+
+/* day-by-day header bar + export */
+.tp-daybar {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 14px;
+}
+.tp-export {
+  background: none;
+  border: none;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+}
+.tp-export:hover { text-decoration: underline; }
+
+/* day tag chips */
+.tp-day-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.tp-day-chip {
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  border-radius: var(--r-pill);
+  padding: 3px 9px;
+}
+
+/* show-more toggle */
+.tp-show-more {
+  width: 100%;
+  margin-top: 10px;
+  padding: 10px;
+  text-align: center;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  background: none;
+  border: 1px dashed var(--border);
+  border-radius: var(--r-lg);
+  cursor: pointer;
+}
+.tp-show-more:hover { background: var(--accent-wash); border-color: var(--accent); }
+
+/* right-rail info cards */
+.tp-info-card {
+  border: 1px solid var(--border-soft);
+  border-radius: var(--r-lg);
+  padding: 14px 16px;
+  background: var(--bg-subtle);
+}
+.tp-info-head { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; }
+.tp-info-big { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; }
+
+/* weather card (spec image 2): big temp + summary on the right, day strip below */
+.tp-weather-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.tp-weather-summary { font-size: 11.5px; color: var(--text-muted); text-align: right; }
+.tp-weather-strip {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-faint);
+  padding-top: 8px;
+  border-top: 1px solid var(--border-soft);
+}
+.tp-weather-day { color: var(--text-secondary); font-weight: 600; }
+.tp-info-body { font-size: 12.5px; line-height: 1.55; color: var(--text-secondary); overflow-wrap: anywhere; }
+.tp-info-row { margin-bottom: 8px; }
+.tp-risk {
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: var(--r-sm);
+  padding: 3px 9px;
+}
+.tp-risk.is-low { background: var(--success-wash); color: var(--success); }
+.tp-risk.is-mid { background: var(--warning-wash); color: var(--warning); }
+.tp-risk.is-high { background: var(--danger-wash); color: var(--danger); }
+.tp-metric-icon.is-vlog { background: var(--bg-inset); }
+
+/* rail news list */
+.tp-news-item { padding-bottom: 11px; border-bottom: 1px solid var(--border-soft); }
+.tp-news-item:last-child { border-bottom: none; padding-bottom: 0; }
+.tp-news-item a, .tp-news-title {
+  font-size: 13px; font-weight: 600; color: var(--accent);
+  text-decoration: none; line-height: 1.4; display: block;
+}
+.tp-news-item a:hover { text-decoration: underline; }
+.tp-news-title { color: var(--text); }
+
+/* rail vlog list */
+.tp-vlog-list { display: flex; flex-direction: column; gap: 10px; }
+.tp-vlog-item { display: flex; gap: 10px; align-items: center; text-decoration: none; }
+.tp-vlog-thumb {
+  width: 64px; height: 40px;
+  border-radius: 6px;
+  flex-shrink: 0;
+  background: #1a1a1d;
+  background-size: cover;
+  background-position: center;
+  display: flex; align-items: center; justify-content: center;
+  color: #fff; font-size: 12px;
+}
+.tp-vlog-title { font-size: 12px; font-weight: 500; color: var(--text-secondary); line-height: 1.4; }
+.tp-vlog-item:hover .tp-vlog-title { color: var(--text); }
 
 .tp-results-head {
   display: flex;

@@ -1,9 +1,18 @@
 import pg from 'pg';
 import { config } from './config.js';
 
+// Neon (and most hosted Postgres) require TLS. node-postgres doesn't enable it
+// just because the URL says sslmode=require, so turn it on explicitly whenever
+// the connection string asks for SSL or we're in production. rejectUnauthorized
+// is false because Neon presents a cert node's default CA bundle doesn't chain
+// to — the connection is still encrypted. Local Docker Postgres needs no SSL.
+const needsSsl =
+  config.isProd || /sslmode=require|neon\.tech/.test(config.databaseUrl);
+
 export const pool = new pg.Pool({
   connectionString: config.databaseUrl,
   max: 10,
+  ...(needsSsl ? { ssl: { rejectUnauthorized: false } } : {}),
 });
 
 // Express owns the identity tables. The Python service owns trip_threads and

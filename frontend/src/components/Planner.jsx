@@ -4,7 +4,10 @@ import { useTripStore } from '../store/useTripStore';
 import { useProfileStore } from '../store/useProfileStore';
 import ProgressRail from './ProgressRail';
 import HitlCard from './HitlCard';
-import { budgetBreakdown, fmtMoney, parseDays, stripBudgetSection } from '../lib/results';
+import {
+  budgetBreakdown, fmtMoney, parseDays, stripBudgetSection,
+  dayChips, buildItineraryMarkdown, downloadFile,
+} from '../lib/results';
 
 // Handles watch?v=, youtu.be/, /embed/ and /shorts/ links.
 const extractYouTubeId = (url) => {
@@ -34,6 +37,8 @@ export default function Planner({ onBack }) {
     origin: '', place: '', num_people: 1, days: 3,
     month: '', year: String(new Date().getFullYear()),
   });
+  // Day cards collapse to the first three; the rest sit behind "Show N more".
+  const [daysExpanded, setDaysExpanded] = useState(false);
 
   // Ranked by actual use, so the top chip is normally home. Suggested rather
   // than prefilled — the origin genuinely changes between trips.
@@ -83,12 +88,60 @@ export default function Planner({ onBack }) {
   // Drop the model's redundant budget table before rendering the plan.
   const plan = isComplete ? stripBudgetSection(sections.itinerary?.plan) : '';
   const days = plan ? parseDays(plan) : [];
+  // Show-more collapse: first three days, rest on demand.
+  const DAY_PREVIEW = 3;
+  const visibleDays = daysExpanded ? days : days.slice(0, DAY_PREVIEW);
+  const hiddenCount = Math.max(days.length - DAY_PREVIEW, 0);
+
   // Prefer the structured, linkable news items; fall back to plain strings for
   // trips saved before the tool started returning links.
   const newsItems =
     sections.news?.news_items?.length > 0
       ? sections.news.news_items
       : (sections.news?.latest_news || []).map((t) => ({ title: t, snippet: '', link: '' }));
+
+  // Weather card: prefer the structured fields the tool now returns; fall back
+  // to sniffing a temperature out of the forecast text for trips saved earlier.
+  const weatherTemp =
+    sections.weather?.temp ||
+    (() => {
+      const m = String(sections.weather?.avg_temp || sections.weather?.forecast || '')
+        .match(/-?\d+\s*°?\s*[CF]/i);
+      return m ? m[0].replace(/\s+/g, '') : '';
+    })();
+  const weatherSummary = sections.weather?.summary || '';
+  const weatherDays = sections.weather?.days || [];
+
+  const riskLevel = (sections.safety?.risk_level || '').toLowerCase();
+  const riskClass = riskLevel.includes('high')
+    ? 'is-high'
+    : riskLevel.includes('safe') || riskLevel.includes('low')
+      ? 'is-low'
+      : 'is-mid';
+
+  // Vlogs as a thumbnail list in the rail. Prefer titled items (newer tool
+  // output); fall back to bare links with a generic label.
+  const vlogList = (() => {
+    const items = sections.vlogs?.vlog_items?.length
+      ? sections.vlogs.vlog_items
+      : (sections.vlogs?.vlog_links || []).map((link, i) => ({ link, title: `Travel vlog ${i + 1}` }));
+    return items
+      .map((v) => {
+        const id = extractYouTubeId(v.link);
+        return {
+          link: v.link,
+          title: v.title,
+          thumb: id ? `https://img.youtube.com/vi/${id}/mqdefault.jpg` : '',
+        };
+      })
+      .filter((v) => v.link);
+  })();
+
+  const handleExport = () =>
+    downloadFile(
+      `${(graphState.place || 'trip').replace(/[^\w]+/g, '-')}-itinerary.md`,
+      buildItineraryMarkdown(graphState, plan),
+    );
 
   return (
     <div className="tp-shell fade-in">
@@ -286,92 +339,158 @@ export default function Planner({ onBack }) {
                 />
               )}
 
-              {/* Budget summary — stacked bar + legend (replaces the old
-                  4-column selections table). Amounts computed from the chosen
-                  options; per-night stays are multiplied out to trip totals. */}
-              {budget.total > 0 && (
-                <div className="tp-budget">
-                  <div className="tp-budget-head">
-                    <span className="tp-section-label" style={{ margin: 0 }}>
-                      Budget summary
-                    </span>
-                    <span className="tp-budget-total">
-                      {fmtMoney(budget.total, budget.symbol)}
-                      <span className="tp-budget-total-note"> total est.</span>
-                    </span>
-                  </div>
-                  <div className="tp-budget-bar">
-                    {budget.parts.map(
-                      (p) =>
-                        p.pct > 0 && (
-                          <span
-                            key={p.key}
-                            style={{ width: `${p.pct}%`, background: p.color }}
-                          />
-                        ),
-                    )}
-                  </div>
-                  <div className="tp-budget-legend">
-                    {budget.parts.map((p) => (
-                      <div key={p.key} className="tp-budget-item">
-                        <span className="tp-budget-swatch" style={{ background: p.color }} />
-                        <div>
-                          <div className="tp-budget-value">{fmtMoney(p.value, budget.symbol)}</div>
-                          <div className="tp-budget-label">{p.label}</div>
-                        </div>
+              {/* Two-column layout (spec 5a): itinerary left, info rail right */}
+              <div className="tp-results-grid">
+                {/* ---------- LEFT: budget + day-by-day ---------- */}
+                <div className="tp-results-main">
+                  {budget.total > 0 && (
+                    <div className="tp-budget tp-budget-compact">
+                      <div className="tp-budget-head">
+                        <span className="tp-section-label" style={{ margin: 0 }}>
+                          Budget summary
+                        </span>
+                        <span className="tp-budget-total">
+                          {fmtMoney(budget.total, budget.symbol)}
+                          <span className="tp-budget-total-note"> total est.</span>
+                        </span>
                       </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+                      <div className="tp-budget-bar">
+                        {budget.parts.map(
+                          (p) =>
+                            p.pct > 0 && (
+                              <span key={p.key} style={{ width: `${p.pct}%`, background: p.color }} />
+                            ),
+                        )}
+                      </div>
+                      <div className="tp-budget-inline">
+                        {budget.parts.map((p) => (
+                          <span key={p.key}>
+                            <span className="tp-dot" style={{ color: p.color }}>●</span>{' '}
+                            {p.label.split(' ·')[0]} {fmtMoney(p.value, budget.symbol)}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
-              {/* Metric cards with icon chips */}
-              <div className="tp-metrics">
-                <div className="tp-metric">
-                  <div className="tp-metric-head">
-                    <span className="tp-metric-icon is-weather">☀</span>
-                    <span className="tp-metric-label">Weather</span>
-                  </div>
-                  <div className="tp-metric-body">
-                    {sections.weather?.forecast || 'No forecast available.'}
-                  </div>
+                  {plan && (
+                    <>
+                      <div className="tp-daybar">
+                        <span className="tp-section-label" style={{ margin: 0 }}>Day by day</span>
+                        <button className="tp-export" onClick={handleExport}>
+                          Export itinerary →
+                        </button>
+                      </div>
+
+                      {days.length > 0 ? (
+                        <>
+                          <div className="tp-days">
+                            {visibleDays.map((d, i) => {
+                              const chips = dayChips(`${d.title} ${d.body}`);
+                              return (
+                                <div key={d.num} className="tp-day">
+                                  <div className={`tp-day-num ${i === 0 ? 'is-lead' : ''}`}>
+                                    <span>DAY</span>
+                                    <strong>{d.num}</strong>
+                                  </div>
+                                  <div className="tp-day-body">
+                                    <div className="tp-day-title">{d.title}</div>
+                                    <div className="tp-day-text">
+                                      <ReactMarkdown>{d.body}</ReactMarkdown>
+                                    </div>
+                                    {chips.length > 0 && (
+                                      <div className="tp-day-chips">
+                                        {chips.map((c) => (
+                                          <span key={c.label} className="tp-day-chip">
+                                            {c.icon} {c.label}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                          {hiddenCount > 0 && (
+                            <button
+                              className="tp-show-more"
+                              onClick={() => setDaysExpanded((v) => !v)}
+                            >
+                              {daysExpanded
+                                ? 'Show fewer days ↑'
+                                : `Show ${hiddenCount} more day${hiddenCount === 1 ? '' : 's'} ↓`}
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <div className="tp-itinerary">
+                          <ReactMarkdown>{plan}</ReactMarkdown>
+                        </div>
+                      )}
+                    </>
+                  )}
                 </div>
 
-                <div className="tp-metric">
-                  <div className="tp-metric-head">
-                    <span className="tp-metric-icon is-safety">🛡</span>
-                    <span className="tp-metric-label">Safety</span>
-                  </div>
-                  <div className="tp-metric-body">
-                    {sections.safety?.risk_level || 'Unknown'}
-                    {sections.safety?.permits_required && (
-                      <div className="tp-table-note">{sections.safety.permits_required}</div>
+                {/* ---------- RIGHT RAIL: weather / safety / news / vlogs ---------- */}
+                <aside className="tp-rail-cards">
+                  <div className="tp-info-card">
+                    <div className="tp-info-head">
+                      <span className="tp-metric-icon is-weather">☀</span>
+                      <span className="tp-metric-label">Weather</span>
+                    </div>
+                    {weatherTemp ? (
+                      <>
+                        <div className="tp-weather-top">
+                          <span className="tp-info-big">{weatherTemp}</span>
+                          {weatherSummary && (
+                            <span className="tp-weather-summary">{weatherSummary}</span>
+                          )}
+                        </div>
+                        {weatherDays.length > 0 && (
+                          <div className="tp-weather-strip">
+                            {weatherDays.map((d, i) => (
+                              <span key={i}>
+                                <span className="tp-weather-day">{d.label}</span> {d.high}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="tp-info-body">
+                        {sections.weather?.forecast || 'No forecast available.'}
+                      </div>
                     )}
                   </div>
-                </div>
 
-                <div className="tp-metric">
-                  <div className="tp-metric-head">
-                    <span className="tp-metric-icon is-transport">✈</span>
-                    <span className="tp-metric-label">Getting there</span>
-                  </div>
-                  <div className="tp-metric-body">
-                    {[transport.label, selections.accommodation?.label]
-                      .filter(Boolean)
-                      .join(' · ') || 'See itinerary'}
-                  </div>
-                </div>
-
-                {newsItems.length > 0 && (
-                  <div className="tp-metric tp-metric-wide">
-                    <div className="tp-metric-head">
-                      <span className="tp-metric-icon is-news">📰</span>
-                      <span className="tp-metric-label">Local context</span>
+                  <div className="tp-info-card">
+                    <div className="tp-info-head">
+                      <span className="tp-metric-icon is-safety">🛡</span>
+                      <span className="tp-metric-label">Safety</span>
                     </div>
-                    <div className="tp-metric-body">
-                      <ul className="tp-news-list">
+                    <div className="tp-info-row">
+                      <span className={`tp-risk ${riskClass}`}>
+                        {sections.safety?.risk_level || 'Unknown'}
+                      </span>
+                    </div>
+                    {sections.safety?.permits_required && (
+                      <div className="tp-info-body">{sections.safety.permits_required}</div>
+                    )}
+                    {sections.safety?.latest_intel && (
+                      <div className="tp-info-body">{sections.safety.latest_intel}</div>
+                    )}
+                  </div>
+
+                  {newsItems.length > 0 && (
+                    <div className="tp-info-card">
+                      <div className="tp-info-head">
+                        <span className="tp-metric-icon is-news">📰</span>
+                        <span className="tp-metric-label">Local news</span>
+                      </div>
+                      <div className="tp-news-list">
                         {newsItems.map((n, i) => (
-                          <li key={i}>
+                          <div key={i} className="tp-news-item">
                             {n.link ? (
                               <a href={n.link} target="_blank" rel="noopener noreferrer">
                                 {n.title}
@@ -381,19 +500,46 @@ export default function Planner({ onBack }) {
                             )}
                             {n.snippet && <div className="tp-news-snippet">{n.snippet}</div>}
                             {n.source && <div className="tp-news-source">{n.source}</div>}
-                          </li>
+                          </div>
                         ))}
-                      </ul>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
+
+                  {vlogList.length > 0 && (
+                    <div className="tp-info-card">
+                      <div className="tp-info-head">
+                        <span className="tp-metric-icon is-vlog">🎥</span>
+                        <span className="tp-metric-label">Travel vlogs</span>
+                      </div>
+                      <div className="tp-vlog-list">
+                        {vlogList.map((v, i) => (
+                          <a
+                            key={i}
+                            className="tp-vlog-item"
+                            href={v.link}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            <span
+                              className="tp-vlog-thumb"
+                              style={v.thumb ? { backgroundImage: `url(${v.thumb})` } : undefined}
+                            >
+                              ▶
+                            </span>
+                            <span className="tp-vlog-title">{v.title}</span>
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </aside>
               </div>
 
-              {/* What you selected — reintroduced summary of the four choices,
-                  with per-leg journeys and tier tags. */}
+              {/* Selections summary kept below the fold as a reference table */}
               {Object.keys(selections).length > 0 && (
                 <>
-                  <p className="tp-section-label">What you selected</p>
+                  <p className="tp-section-label" style={{ marginTop: 28 }}>What you selected</p>
                   <div className="tp-table-wrap">
                     <table className="tp-table">
                       <thead>
@@ -439,58 +585,6 @@ export default function Planner({ onBack }) {
                       </tbody>
                     </table>
                   </div>
-                </>
-              )}
-
-              {sections.vlogs?.vlog_links?.length > 0 && (
-                <>
-                  <p className="tp-section-label">Watch before you go</p>
-                  <div className="tp-vlogs">
-                    {sections.vlogs.vlog_links.map((link, i) => {
-                      const id = extractYouTubeId(link);
-                      if (!id) return null;
-                      return (
-                        <div key={i} className="tp-vlog">
-                          <iframe
-                            src={`https://www.youtube.com/embed/${id}?rel=0`}
-                            title={`Travel vlog ${i + 1}`}
-                            allow="accelerometer; clipboard-write; encrypted-media; picture-in-picture"
-                            allowFullScreen
-                          />
-                        </div>
-                      );
-                    })}
-                  </div>
-                </>
-              )}
-
-              {plan && (
-                <>
-                  <p className="tp-section-label">Day by day</p>
-                  {days.length > 0 ? (
-                    <div className="tp-days">
-                      {days.map((d, i) => (
-                        <div key={d.num} className="tp-day">
-                          {/* First day's spine is accent, the rest ink —
-                              matching the wireframe's lead-day emphasis. */}
-                          <div className={`tp-day-num ${i === 0 ? 'is-lead' : ''}`}>
-                            <span>DAY</span>
-                            <strong>{d.num}</strong>
-                          </div>
-                          <div className="tp-day-body">
-                            <div className="tp-day-title">{d.title}</div>
-                            <div className="tp-day-text">
-                              <ReactMarkdown>{d.body}</ReactMarkdown>
-                            </div>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="tp-itinerary">
-                      <ReactMarkdown>{plan}</ReactMarkdown>
-                    </div>
-                  )}
                 </>
               )}
             </div>

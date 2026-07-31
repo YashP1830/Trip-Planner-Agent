@@ -13,6 +13,7 @@ needs the policy too. The guard only stops uvicorn.run() from recursing.
 """
 
 import asyncio
+import os
 import sys
 
 if sys.platform == "win32":
@@ -21,13 +22,20 @@ if sys.platform == "win32":
 if __name__ == "__main__":
     import uvicorn
 
-    # 127.0.0.1, never 0.0.0.0: this service trusts the X-User-Id header it is
-    # given, so it must not be reachable from outside the machine. Express is
-    # the only thing that should ever talk to it.
+    prod = os.environ.get("ENV", "dev").lower() == "production"
+
+    # Locally we bind 127.0.0.1 so nothing off-machine can reach a service that
+    # trusts the X-User-Id header. On Render each service gets its own host, so
+    # we must bind 0.0.0.0 and use the injected $PORT — there the shared
+    # INTERNAL_API_KEY (required on every route) is what keeps it locked down,
+    # not the network boundary.
+    host = os.environ.get("HOST", "0.0.0.0" if prod else "127.0.0.1")
+    port = int(os.environ.get("PORT", "8000"))
+
     uvicorn.run(
         "main:app",
-        host="127.0.0.1",
-        port=8000,
-        reload=True,
-        reload_dirs=["."],
+        host=host,
+        port=port,
+        reload=not prod,          # file-watch reload is a dev-only convenience
+        reload_dirs=["."] if not prod else None,
     )

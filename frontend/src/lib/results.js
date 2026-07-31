@@ -83,6 +83,81 @@ export function stripBudgetSection(plan) {
  * no recognisable day headings, so the caller can fall back to raw markdown
  * rather than showing an empty timeline.
  */
+// Keyword → chip. Order matters (first match per keyword wins); we surface up
+// to three per day. Derived from the day's own text since the model doesn't
+// emit structured tags — purely descriptive, never load-bearing.
+const CHIP_RULES = [
+  [/\b(arriv|check[\s-]?in|land|depart|transfer|travel day)\b/i, '🏨', 'Travel'],
+  [/\b(temple|shrine|torii|palace|fort|museum|heritage|monument|cathedral|church)\b/i, '⛩', 'Sightseeing'],
+  [/\b(food|eat|dining|lunch|dinner|breakfast|cuisine|street food|restaurant|izakaya|cafe)\b/i, '🍜', 'Food'],
+  [/\b(market|bazaar|shopping|shop|souk)\b/i, '🛍', 'Market'],
+  [/\b(hike|trek|trail|summit|climb)\b/i, '🥾', 'Hiking'],
+  [/\b(beach|coast|shore|island|snorkel|dive)\b/i, '🏖', 'Beach'],
+  [/\b(cruise|boat|ferry|kayak|river|canal)\b/i, '🚣', 'Cruise'],
+  [/\b(garden|grove|park|forest|lake|nature|valley|waterfall)\b/i, '🌿', 'Nature'],
+  [/\b(walk|stroll|wander|old town|promenade)\b/i, '🚶', 'Walking'],
+  [/\b(night|bar|club|pub|live music)\b/i, '🌙', 'Nightlife'],
+  [/\b(spa|onsen|relax|rest|leisure)\b/i, '💆', 'Relax'],
+];
+
+export function dayChips(text) {
+  const seen = new Set();
+  const chips = [];
+  for (const [re, icon, label] of CHIP_RULES) {
+    if (chips.length >= 3) break;
+    if (re.test(text) && !seen.has(label)) {
+      seen.add(label);
+      chips.push({ icon, label });
+    }
+  }
+  return chips;
+}
+
+/** Build a portable Markdown document of the whole trip for download. */
+export function buildItineraryMarkdown(state, planText) {
+  const s = state || {};
+  const sel = s.selections || {};
+  const b = budgetBreakdown(sel, s.days);
+  const meta = [s.region, s.terrain, s.time_of_year].filter(Boolean).join(' · ');
+
+  const lines = [
+    `# ${s.place || 'Trip'} — itinerary`,
+    meta,
+    s.origin ? `Departing from ${s.origin}` : '',
+    '',
+    '## Budget summary',
+    b.total > 0 ? `**Total est. ${fmtMoney(b.total, b.symbol)}**` : '',
+    ...b.parts.filter((p) => p.value > 0).map((p) => `- ${p.label}: ${fmtMoney(p.value, b.symbol)}`),
+    '',
+    '## Your selections',
+    ...Object.entries(sel).map(([name, o]) => {
+      const cap = name.charAt(0).toUpperCase() + name.slice(1);
+      const legs = (o.legs || []).length > 1
+        ? o.legs.map((l) => `    - ${l.from_place} → ${l.to_place} by ${l.mode} (${l.cost})`).join('\n')
+        : '';
+      return `- **${cap}:** ${o.label}${o.tier ? ` — ${o.tier} tier` : ''} · ${o.cost}${legs ? '\n' + legs : ''}`;
+    }),
+    '',
+    '## Day by day',
+    (planText || '').trim(),
+    '',
+  ];
+  return lines.filter((l) => l !== null && l !== undefined).join('\n');
+}
+
+/** Trigger a client-side file download. */
+export function downloadFile(filename, content, type = 'text/markdown') {
+  const blob = new Blob([content], { type: `${type};charset=utf-8` });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 export function parseDays(plan) {
   if (typeof plan !== 'string') return [];
   // Horizontal whitespace only around the title — a plain `\s*` would swallow

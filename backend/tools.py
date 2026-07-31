@@ -78,32 +78,85 @@ def _tavily_content(query: str) -> str:
             parts.append(item)
     return " ".join(p for p in parts if p)
 
+def _parse_owm(text: str) -> dict:
+    """
+    Pull structured fields out of the OpenWeatherMap wrapper's text blob so the
+    UI can render a clean card (big temp + one-line summary) instead of dumping
+    the whole report. Everything is best-effort; missing pieces are just omitted.
+    """
+    cond = re.search(r"Detailed status:\s*([^\n]+)", text, re.I)
+    cur = re.search(r"Current:\s*(-?\d+(?:\.\d+)?)", text, re.I)
+    condition = (cond.group(1).strip().capitalize() if cond else "")
+    temp = f"{round(float(cur.group(1)))}°C" if cur else ""
+
+    # "Rain: {}" means no rain data → low risk; any content implies rain.
+    rain_m = re.search(r"Rain:\s*(\{[^}]*\}|[^\n]+)", text, re.I)
+    rain_txt = (rain_m.group(1).strip() if rain_m else "{}")
+    rain_phrase = "low rain risk" if rain_txt in ("{}", "None", "") else "rain likely"
+
+    summary = " · ".join([p for p in [condition, rain_phrase] if p])
+    return {"temp": temp, "condition": condition, "summary": summary}
+
+
+def _daily_strip(place: str, api_key: str) -> list:
+    """
+    Best-effort 5-day high-temperature strip via pyowm's 3-hourly forecast,
+    bucketed to daily maxima. Returns [] on any failure (the UI hides the strip
+    when it's empty rather than inventing numbers).
+    """
+    try:
+        from pyowm import OWM
+        from collections import OrderedDict
+
+        mgr = OWM(api_key).weather_manager()
+        fc = mgr.forecast_at_place(place, "3h").forecast
+        highs: "OrderedDict[str, float]" = OrderedDict()
+        for w in fc:
+            day = w.reference_time("date")           # datetime
+            key = day.strftime("%a")                 # Mon, Tue, ...
+            t = w.temperature("celsius").get("temp")
+            if t is None:
+                continue
+            highs[key] = max(highs.get(key, -999), t)
+        return [{"label": k, "high": f"{round(v)}°"} for k, v in list(highs.items())[:5]]
+    except Exception:
+        return []
+
+
 # --- 1. Weather Tool ---
 @tool
 def get_weather_forecast(place: str, days: int, time_of_year: str = "") -> str:
     """Fetches a weather snapshot, framed by the season the traveller is going in."""
     season_note = f" Travelling in {time_of_year}." if time_of_year else ""
-    if not os.environ.get("OPENWEATHERMAP_API_KEY"):
+    api_key = os.environ.get("OPENWEATHERMAP_API_KEY")
+    if not api_key:
         return json.dumps({
             "forecast": f"Mild weather expected over {days} days.{season_note}",
-            "avg_temp": "22°C", "season": time_of_year, "note": "Demo Mode",
+            "temp": "22°C", "summary": "Mild · low rain risk",
+            "days": [], "season": time_of_year, "note": "Demo Mode",
         })
-        
+
     try:
         weather_wrapper = OpenWeatherMapAPIWrapper()
         raw_weather = weather_wrapper.run(place)
+        parsed = _parse_owm(raw_weather)
         # Live current conditions only cover the next few days. When the trip is
         # months out, the season the traveller actually chose matters more than
         # today's reading, so both are returned and labelled.
         return json.dumps({
             "forecast": raw_weather + season_note,
-            "avg_temp": "Calculated via forecast report",
+            "temp": parsed["temp"],
+            "condition": parsed["condition"],
+            "summary": parsed["summary"] or "Current conditions",
+            "days": _daily_strip(place, api_key),
+            "avg_temp": parsed["temp"],
             "season": time_of_year,
             "note": ("Current conditions; trip is planned for "
                      f"{time_of_year}." if time_of_year else "Current conditions."),
         })
     except Exception as e:
-        return json.dumps({"forecast": f"Forecast metrics unavailable right now.", "avg_temp": "N/A", "error": str(e)})
+        return json.dumps({"forecast": "Forecast metrics unavailable right now.",
+                           "temp": "", "summary": "", "days": [], "error": str(e)})
 
 
 # --- 2. Accommodation Tool (SerpApi Google Hotels) ---
@@ -197,18 +250,26 @@ def get_youtube_vlogs(place: str, time_of_year: str = "") -> str:
         results = search.get_dict()
         
         video_urls = []
-        # SerpApi returns a clean list of video dictionaries
-        for video in results.get("video_results", [])[:2]:
+        video_items = []
+        # SerpApi returns a clean list of video dictionaries. `vlog_items`
+        # carries the title too, so the UI can show a labelled thumbnail;
+        # `vlog_links` is kept for older callers.
+        for video in results.get("video_results", [])[:3]:
             link = video.get("link")
             if link:
                 video_urls.append(link)
-                
+                video_items.append({
+                    "link": link,
+                    "title": video.get("title", "Travel vlog"),
+                })
+
         return json.dumps({
             "vlog_links": video_urls,
-            "query_used": params["search_query"]
+            "vlog_items": video_items,
+            "query_used": params["search_query"],
         })
     except Exception as e:
-        return json.dumps({"vlog_links": [], "error": str(e)})
+        return json.dumps({"vlog_links": [], "vlog_items": [], "error": str(e)})
 
 
 # --- REPLACED: Dedicated News Tool (Using SerpApi Google News) ---
