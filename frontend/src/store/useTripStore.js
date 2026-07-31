@@ -17,6 +17,20 @@ import { apiJson, apiStream, apiFetch } from '../lib/api';
 
 const LAST_THREAD_KEY = 'tp:lastThreadId';
 
+// The stages in the order the graph runs them. Used to keep the progress/label
+// moving strictly FORWARD during a run: when a paused section resumes, its
+// *_choose node re-emits a `node` event for the step you just finished, which
+// would otherwise snap the loading label back to (e.g.) "choosing transport"
+// while the next section is actually being generated. We ignore any node event
+// that sits at or behind the stage we've already advanced to.
+const STAGE_ORDER = [
+  'router', 'hitl_terrain_prompt', 'hitl_region_prompt', 'feasibility_check',
+  'hitl_budget_prompt', 'researching', 'hitl_transport_prompt',
+  'hitl_accommodation_prompt', 'hitl_food_prompt', 'hitl_activities_prompt',
+  'synthesizing', 'completed',
+];
+const stageIndex = (id) => STAGE_ORDER.indexOf(id);
+
 function makeThreadId() {
   return typeof crypto !== 'undefined' && crypto.randomUUID
     ? crypto.randomUUID()
@@ -80,7 +94,15 @@ export const useTripStore = create((set, get) => ({
 
   // ---- shared stream handlers -------------------------------------------
   _handlers: () => ({
-    onNode: (id) => id && set({ activeStepId: id }),
+    onNode: (id) => {
+      if (!id) return;
+      // Only ever move forward. A resumed *_choose node re-emits the step we
+      // just answered; ignoring backward events keeps the loading label on the
+      // section actually being worked on next.
+      const cur = stageIndex(get().activeStepId);
+      const next = stageIndex(id);
+      if (next === -1 || next >= cur) set({ activeStepId: id });
+    },
     // Token frames still arrive but are intentionally dropped: the UI shows a
     // stage label instead of raw model output, and accumulating an unbounded
     // string re-rendered the tree on every chunk for something never displayed.

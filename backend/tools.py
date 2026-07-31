@@ -233,7 +233,9 @@ def get_current_news(place: str) -> str:
         items = []
         # Structured items so the UI can link each headline to its source and
         # show the full snippet, rather than a pre-truncated joined string.
-        for news in results.get("news_results", [])[:4]:
+        # Capped at 3: the top three are consistently relevant, but the 4th
+        # result is often loosely related or padded, so we drop it.
+        for news in results.get("news_results", [])[:3]:
             title = news.get("title", "")
             if not title:
                 continue
