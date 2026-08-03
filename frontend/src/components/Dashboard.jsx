@@ -73,6 +73,13 @@ export default function Dashboard({ onNewTrip, onOpenTrip }) {
         </button>
       </div>
 
+      {/* Mobile/tablet: the dashed grid card is hidden and this full-width accent
+          CTA takes its place (Responsive Frontend Spec §3.1). */}
+      <button className="tp-plan-fab" onClick={onNewTrip}>
+        <span className="tp-plan-fab-plus">+</span>
+        Plan a new trip
+      </button>
+
       <p className="tp-section-label">Your trips</p>
 
       {threadsLoading && threads.length === 0 && (

@@ -9,6 +9,7 @@ import Dashboard from './components/Dashboard';
 import Planner from './components/Planner';
 import ProfilePage from './components/ProfilePage';
 import TopNav from './components/TopNav';
+import TabBar from './components/TabBar';
 
 /**
  * Shell and router.
@@ -81,6 +82,7 @@ export default function App() {
       {view === 'trips' && (
         <Dashboard onNewTrip={handleNewTrip} onOpenTrip={handleOpenTrip} />
       )}
+      <TabBar view={view} onNavigate={handleNavigate} onNewTrip={handleNewTrip} />
     </>
   );
 }

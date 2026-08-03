@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { useTripStore } from '../store/useTripStore';
 import { useProfileStore } from '../store/useProfileStore';
@@ -8,6 +8,7 @@ import {
   budgetBreakdown, fmtMoney, parseDays, stripBudgetSection,
   dayChips, buildItineraryMarkdown, downloadFile,
 } from '../lib/results';
+import { loadRates } from '../lib/fx';
 
 // Handles watch?v=, youtu.be/, /embed/ and /shorts/ links.
 const extractYouTubeId = (url) => {
@@ -39,6 +40,14 @@ export default function Planner({ onBack }) {
   });
   // Day cards collapse to the first three; the rest sit behind "Show N more".
   const [daysExpanded, setDaysExpanded] = useState(false);
+  // Validation message for the Travellers/Days fields (empty or zero input).
+  const [formError, setFormError] = useState('');
+  // Live FX rates power the budget summary's currency conversion. Fetch once on
+  // mount; bumping this state re-runs budgetBreakdown with the fresh rates.
+  const [, setFxTick] = useState(0);
+  useEffect(() => {
+    loadRates().then((changed) => changed && setFxTick((t) => t + 1));
+  }, []);
 
   // Ranked by actual use, so the top chip is normally home. Suggested rather
   // than prefilled — the origin genuinely changes between trips.
@@ -46,8 +55,26 @@ export default function Planner({ onBack }) {
 
   const handleStart = (e) => {
     e.preventDefault();
-    const { month, year, ...rest } = form;
-    initiateTrip({ ...rest, time_of_year: month ? `${month} ${year}` : '' });
+    // The fields can be cleared to empty (see below), so validate here rather
+    // than silently snapping a blank back to 1.
+    const people = parseInt(form.num_people, 10);
+    const numDays = parseInt(form.days, 10);
+    if (!people || people < 1) {
+      setFormError('Please enter at least 1 traveller.');
+      return;
+    }
+    if (!numDays || numDays < 1) {
+      setFormError('Please enter at least 1 day.');
+      return;
+    }
+    setFormError('');
+    const { month, year, num_people, days, ...rest } = form;
+    initiateTrip({
+      ...rest,
+      num_people: people,
+      days: numDays,
+      time_of_year: month ? `${month} ${year}` : '',
+    });
   };
 
   const sections = graphState?.sections?.reduce((acc, s) => {
@@ -206,17 +233,26 @@ export default function Planner({ onBack }) {
                 <label htmlFor="people">Travellers</label>
                 <input
                   id="people" className="tp-input" type="number" min="1"
+                  inputMode="numeric"
                   value={form.num_people}
-                  onChange={(e) =>
-                    setForm({ ...form, num_people: parseInt(e.target.value) || 1 })}
+                  onChange={(e) => {
+                    // Keep the raw value so the field can be erased to empty and
+                    // retyped on any device; it's validated on submit.
+                    setForm({ ...form, num_people: e.target.value });
+                    if (formError) setFormError('');
+                  }}
                 />
               </div>
               <div className="tp-field">
                 <label htmlFor="days">Days</label>
                 <input
                   id="days" className="tp-input" type="number" min="1"
+                  inputMode="numeric"
                   value={form.days}
-                  onChange={(e) => setForm({ ...form, days: parseInt(e.target.value) || 1 })}
+                  onChange={(e) => {
+                    setForm({ ...form, days: e.target.value });
+                    if (formError) setFormError('');
+                  }}
                 />
               </div>
             </div>
@@ -243,9 +279,10 @@ export default function Planner({ onBack }) {
               </div>
             </div>
 
+            {formError && <div className="tp-alert">{formError}</div>}
             {error && <div className="tp-alert">{error}</div>}
 
-            <button type="submit" className="tp-btn tp-btn-primary" disabled={busy}>
+            <button type="submit" className="tp-btn tp-btn-primary tp-plan-cta" disabled={busy}>
               Start planning →
             </button>
           </form>
@@ -370,6 +407,11 @@ export default function Planner({ onBack }) {
                           </span>
                         ))}
                       </div>
+                      {budget.converted && (
+                        <p className="tp-budget-fx">
+                          Mixed currencies converted to {budget.symbol} at current exchange rates.
+                        </p>
+                      )}
                     </div>
                   )}
 

@@ -40,18 +40,21 @@ export default function TopNav({ view, onNavigate, onSignOut }) {
         <Logo size={24} />
 
         <div className="tp-nav-right">
-          <button
-            className={`tp-nav-link ${view === 'trips' || view === 'planner' ? 'is-active' : ''}`}
-            onClick={() => onNavigate('trips')}
-          >
-            Trips
-          </button>
-          <button
-            className={`tp-nav-link ${view === 'profile' ? 'is-active' : ''}`}
-            onClick={() => onNavigate('profile')}
-          >
-            Profile
-          </button>
+          {/* Text destinations move to the bottom tab bar on mobile (≤640). */}
+          <div className="tp-nav-links">
+            <button
+              className={`tp-nav-link ${view === 'trips' || view === 'planner' ? 'is-active' : ''}`}
+              onClick={() => onNavigate('trips')}
+            >
+              Trips
+            </button>
+            <button
+              className={`tp-nav-link ${view === 'profile' ? 'is-active' : ''}`}
+              onClick={() => onNavigate('profile')}
+            >
+              Profile
+            </button>
+          </div>
 
           <button
             className="tp-icon-btn"

@@ -746,7 +746,9 @@ select.tp-input:disabled { opacity: 0.5; cursor: not-allowed; }
   position: sticky;
   top: 88px;   /* clears the sticky top nav */
 }
-@media (max-width: 900px) {
+/* Tablet & mobile: itinerary collapses to one column, rail (weather / safety /
+   news / vlogs) stacks below the day cards instead of sticking to the side. */
+@media (max-width: 1024px) {
   .tp-results-grid { grid-template-columns: 1fr; }
   .tp-rail-cards { position: static; }
 }
@@ -761,6 +763,7 @@ select.tp-input:disabled { opacity: 0.5; cursor: not-allowed; }
   color: var(--text-muted);
 }
 .tp-budget-inline .tp-dot { font-weight: 700; }
+.tp-budget-fx { font-size: 11px; color: var(--text-faint); margin: 10px 0 0; }
 
 /* day-by-day header bar + export */
 .tp-daybar {
@@ -1155,17 +1158,145 @@ select.tp-input:disabled { opacity: 0.5; cursor: not-allowed; }
 .fade-in { animation: tp-fade 0.25s ease; }
 @keyframes tp-fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 
-/* ---------- responsive ---------- */
-@media (max-width: 900px) {
-  .tp-shell { padding: 24px 20px; }
-  .tp-nav { padding: 14px 20px; }
-  .tp-nav-right { gap: 16px; }
-  .tp-stat-row { grid-template-columns: repeat(2, 1fr); }
-  .tp-trip-grid { grid-template-columns: 1fr; }
-  .tp-page-head { flex-direction: column; align-items: flex-start; }
-  .tp-row { flex-direction: column; }
-  .tp-rail { overflow-x: auto; padding-bottom: 6px; }
+/* ==========================================================================
+   Responsive tiers (Responsive Frontend Spec)
+     mobile   ≤640
+     tablet   641–1024
+     desktop  ≥1025  (unchanged — no rules target it)
+   The desktop layout is the source of truth; everything below only scales it
+   down. Design tokens, colours and component vocabulary are untouched.
+   ========================================================================== */
+
+/* Group the two text destinations so they can leave the top bar on mobile. */
+.tp-nav-links { display: flex; align-items: center; gap: 28px; }
+
+/* ---- bottom tab bar (mobile only) ---- */
+.tp-tabbar { display: none; }
+.tp-plan-fab { display: none; }
+
+/* ---------- tablet: 641–1024 ---------- */
+@media (min-width: 641px) and (max-width: 1024px) {
+  .tp-shell { padding: 32px 28px; }
+  .tp-nav-inner { padding: 16px 28px; }
+  .tp-nav-right { gap: 20px; }
+  .tp-nav-links { gap: 20px; }
+  .tp-stat-row { grid-template-columns: repeat(3, 1fr); }
+  .tp-trip-grid { grid-template-columns: repeat(2, 1fr); }
+
+  /* 3 stat cards fill the 3-col row exactly; the dashed in-grid "new trip"
+     card gives way to the full-width accent CTA below. */
+  .tp-stat-new { display: none; }
+  .tp-plan-fab { display: flex; }
 }
+
+/* ---------- mobile: ≤640 ---------- */
+@media (max-width: 640px) {
+  /* No fixed page widths, and leave room for the fixed bottom tab bar. */
+  .tp-shell {
+    padding: 20px 16px;
+    padding-bottom: calc(80px + env(safe-area-inset-bottom));
+  }
+  .tp-nav-inner { padding: 12px 16px; }
+  .tp-nav-right { gap: 12px; }
+
+  /* Top bar becomes logo + theme + avatar; text links drop to the tab bar. */
+  .tp-nav-links { display: none; }
+
+  .tp-h1 { font-size: 26px; }
+  .tp-page-head { flex-direction: column; align-items: flex-start; gap: 10px; }
+  .tp-pill { align-self: flex-start; }
+
+  /* Stats: 2-col. Three cards means the third would sit lonely beside a gap,
+     so it spans the full width. The in-grid CTA is replaced by .tp-plan-fab. */
+  .tp-stat-row { grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  .tp-stat-row .tp-stat:nth-child(3) { grid-column: 1 / -1; }
+  .tp-stat-new { display: none; }
+  .tp-plan-fab { display: flex; }
+
+  .tp-trip-grid { grid-template-columns: 1fr; }
+
+  /* Short field pairs (Travellers/Days, Month/Year) STAY side-by-side and stay
+     typed number inputs — never stacked, never sliders. */
+  .tp-row { flex-direction: row; gap: 12px; }
+  .tp-row .tp-field { flex: 1; min-width: 0; }
+  .tp-input { height: 50px; }            /* comfortable touch target */
+  select.tp-input { height: 50px; }
+
+  /* Live-run stepper scrolls horizontally instead of wrapping. */
+  .tp-rail { overflow-x: auto; padding-bottom: 8px; -webkit-overflow-scrolling: touch; }
+
+  /* HITL tier cards stack one per row. */
+  .tp-options { grid-template-columns: 1fr; }
+
+  /* Itinerary hero is shorter on a phone; budget legend may wrap. */
+  .tp-hero { aspect-ratio: auto; height: 180px; }
+  .tp-results-head { flex-direction: column; }
+  .tp-budget-inline { flex-wrap: wrap; gap: 12px; }
+  .tp-day-num { width: 52px; }
+
+  /* Sticky "Start planning" CTA, thumb-reachable, sitting above the tab bar. */
+  .tp-plan-cta {
+    position: sticky;
+    bottom: calc(72px + env(safe-area-inset-bottom));
+    z-index: 15;
+    box-shadow: var(--shadow-card);
+  }
+}
+
+/* ---- bottom tab bar visuals (shown ≤640 above) ---- */
+@media (max-width: 640px) {
+  .tp-tabbar {
+    display: flex;
+    position: fixed;
+    left: 0; right: 0; bottom: 0;
+    z-index: 30;
+    justify-content: space-around;
+    align-items: center;
+    padding: 8px 12px max(12px, env(safe-area-inset-bottom));
+    background: var(--bg);   /* fallback where color-mix is unsupported */
+    background: color-mix(in srgb, var(--bg) 92%, transparent);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-top: 1px solid var(--border-soft);
+  }
+}
+.tp-tab-item {
+  flex: 1;
+  min-height: 44px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  background: none;
+  border: none;
+  font-family: inherit;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+.tp-tab-item.is-active { color: var(--accent); }
+.tp-tab-icon { font-size: 18px; line-height: 1; }
+.tp-tab-label { font-size: 11px; font-weight: 600; letter-spacing: 0.01em; }
+
+/* ---- full-width "Plan a new trip" CTA (tablet + mobile) ---- */
+.tp-plan-fab {
+  width: 100%;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-bottom: 32px;
+  padding: 15px 16px;
+  border: none;
+  border-radius: var(--r-xl);
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tp-plan-fab:hover { filter: brightness(1.06); }
+.tp-plan-fab-plus { font-size: 20px; font-weight: 300; line-height: 1; }
 
 /* ---------- account dropdown (TopNav) ---------- */
 .tp-avatar-wrap { position: relative; }

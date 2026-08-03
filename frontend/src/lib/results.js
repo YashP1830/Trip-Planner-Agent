@@ -1,4 +1,5 @@
 // Helpers for the revamped results view (wireframe 4a).
+import { currencyCodeOf, convert, CODE_SYMBOL } from './fx';
 
 /** First numeric value in a cost string ("$74/night" -> 74, "Total $430" -> 430). */
 export function parseAmount(cost) {
@@ -28,18 +29,43 @@ export function detectCurrency(selections) {
  *
  * Per-night accommodation is multiplied out by nights so the bar reflects the
  * real trip cost, not a nightly rate sitting next to whole-trip figures.
+ *
+ * Each section may be quoted in its own currency (the transport in ₹, the hotel
+ * in $, …). Adding those raw would be nonsense, so every section is detected and
+ * converted to a single target currency first: if the trip mixes currencies we
+ * convert everything to rupees (the app's home currency); if it's all one
+ * currency we keep it as-is and convert nothing.
  */
 export function budgetBreakdown(selections, days) {
   const nights = Math.max((Number(days) || 1) - 1, 1);
   const sel = selections || {};
 
-  const transport = parseAmount(sel.transport?.cost);
+  // Raw amount + its own currency for each section, accommodation expanded to
+  // the whole stay when it's quoted per night.
+  const raw = {
+    transport: { amount: parseAmount(sel.transport?.cost), code: currencyCodeOf(sel.transport?.cost) },
+    stay: (() => {
+      const a = parseAmount(sel.accommodation?.cost);
+      const perNight = /night/i.test(sel.accommodation?.cost || '');
+      return { amount: perNight ? a * nights : a, code: currencyCodeOf(sel.accommodation?.cost), perNight };
+    })(),
+    food: { amount: parseAmount(sel.food?.cost), code: currencyCodeOf(sel.food?.cost) },
+    activities: { amount: parseAmount(sel.activities?.cost), code: currencyCodeOf(sel.activities?.cost) },
+  };
 
-  const stayRaw = parseAmount(sel.accommodation?.cost);
-  const perNight = /night/i.test(sel.accommodation?.cost || '');
-  const stay = perNight ? stayRaw * nights : stayRaw;
+  // Which currencies actually appear (ignoring blank/zero lines).
+  const codes = [...new Set(
+    Object.values(raw).filter((r) => r.amount > 0 && r.code).map((r) => r.code),
+  )];
+  const mixed = codes.length > 1;
+  // Mixed → rupees; single currency → that currency; nothing detected → $.
+  const target = mixed ? 'INR' : (codes[0] || 'USD');
 
-  const food = parseAmount(sel.food?.cost) + parseAmount(sel.activities?.cost);
+  const c = (r) => convert(r.amount, r.code || target, target);
+
+  const transport = c(raw.transport);
+  const stay = c(raw.stay);
+  const food = c(raw.food) + c(raw.activities);
 
   const total = transport + stay + food;
   const pct = (v) => (total > 0 ? Math.round((v / total) * 100) : 0);
@@ -47,8 +73,10 @@ export function budgetBreakdown(selections, days) {
   return {
     total,
     nights,
-    symbol: detectCurrency(sel),
-    stayPerNight: perNight,
+    symbol: CODE_SYMBOL[target] || '$',
+    targetCode: target,
+    converted: mixed,        // true when we had to convert mixed currencies
+    stayPerNight: raw.stay.perNight,
     parts: [
       { key: 'transport', label: 'Transport', value: transport, pct: pct(transport), color: 'var(--accent)' },
       { key: 'stay', label: `Stay · ${nights} night${nights === 1 ? '' : 's'}`, value: stay, pct: pct(stay), color: 'var(--success)' },
